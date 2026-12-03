@@ -4,6 +4,7 @@ pub mod models;
 pub mod notifier;
 pub mod power;
 pub mod redact;
+pub mod updater;
 pub mod vault;
 
 use crate::bilibili::tasks::{parse_room_ids, parse_task_ids};
@@ -228,6 +229,11 @@ fn get_vault_path(state: State<'_, AppState>) -> String {
     state.manager.vault_path_string()
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    updater::check_latest_release().await
+}
+
 fn setup_tray(app: &tauri::App, manager: Arc<AppManager>) -> tauri::Result<()> {
     let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let start_all_i = MenuItem::with_id(app, "start_all", "全部开始挂机", true, None::<&str>)?;
@@ -363,6 +369,7 @@ pub fn run() {
             clear_logs,
             clear_claimed_cache,
             get_vault_path,
+            check_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BiliDropsHelper");

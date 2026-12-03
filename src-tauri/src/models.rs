@@ -374,6 +374,7 @@ pub struct PowerCountdownState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrapState {
+    pub app_version: String,
     pub config: GlobalConfig,
     pub accounts: Vec<AccountSummary>,
     pub runtimes: HashMap<String, AccountRuntimeSnapshot>,

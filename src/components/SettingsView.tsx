@@ -10,6 +10,7 @@ import {
   Info,
   Loader2,
   Power,
+  RefreshCw,
   RotateCcw,
   Save,
   Send,
@@ -22,13 +23,19 @@ import { GITHUB_URL } from "./Sidebar";
 const UPSTREAM_URL = "https://github.com/mi0e/BiliBiliDropsMiner";
 
 interface SettingsViewProps {
+  appVersion: string;
   config: GlobalConfig;
+  checkingUpdate: boolean;
+  onCheckUpdate: () => void;
   onConfigSaved: (config: GlobalConfig) => void;
   onNotify: (msg: string, kind?: "info" | "error") => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  appVersion,
   config,
+  checkingUpdate,
+  onCheckUpdate,
   onConfigSaved,
   onNotify,
 }) => {
@@ -374,9 +381,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="flex items-center gap-2 text-base font-bold text-ink">
             <Info className="h-4 w-4 text-sky-500" />
-            关于 BiliDropsHelper v1.0.1
+            关于 BiliDropsHelper v{appVersion}
           </h3>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={onCheckUpdate}
+              className="surface-subtle inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-sky-600 transition hover:bg-sky-500/10 active:scale-95 disabled:opacity-50 dark:text-sky-400 cursor-pointer"
+            >
+              {checkingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {checkingUpdate ? "检查中..." : "检查更新"}
+            </button>
             <button
               type="button"
               onClick={() => api.openExternalUrl(GITHUB_URL).catch(() => {})}

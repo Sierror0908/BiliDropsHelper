@@ -32,6 +32,7 @@ interface SidebarProps {
   accounts: AccountSummary[];
   runtimes: Record<string, AccountRuntimeSnapshot>;
   errorLogCount: number;
+  hasUpdate: boolean;
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onOpenAddAccount: () => void;
@@ -44,6 +45,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   accounts,
   runtimes,
   errorLogCount,
+  hasUpdate,
   theme,
   onToggleTheme,
   onOpenAddAccount,
@@ -113,6 +115,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           active={activeTab.kind === "settings"}
           icon={<Settings className="h-[18px] w-[18px]" />}
           label="通知与设置"
+          badge={hasUpdate ? "新版本" : undefined}
+          badgeClass="bg-pink-500/15 text-pink-600 dark:text-pink-300"
           onClick={() => onSelectTab({ kind: "settings" })}
         />
       </nav>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, XCircle } from "lucide-react";
+import { CheckCircle2, Download, Sparkles, X, XCircle } from "lucide-react";
 import { api, events } from "./api";
 import { AccountDetailView } from "./components/AccountDetailView";
 import { AddAccountModal } from "./components/AddAccountModal";
@@ -9,6 +9,7 @@ import { PowerCountdownBanner } from "./components/PowerCountdownBanner";
 import { Sidebar, type ActiveTab } from "./components/Sidebar";
 import { SettingsView } from "./components/SettingsView";
 import { TaskDiscoveryModal } from "./components/TaskDiscoveryModal";
+import { UpdateModal } from "./components/UpdateModal";
 import type {
   AccountRuntimeSnapshot,
   AccountSummary,
@@ -16,6 +17,7 @@ import type {
   LogEntry,
   MissionRewardClaimResult,
   PowerCountdownState,
+  UpdateCheckResult,
 } from "./types";
 import { getRuntimeOrIdle } from "./utils/format";
 
@@ -87,6 +89,7 @@ function toggleSet(set: Set<string>, id: string, add: boolean): Set<string> {
 }
 
 export default function App() {
+  const [appVersion, setAppVersion] = useState("1.0.2");
   const [config, setConfig] = useState<GlobalConfig>(DEFAULT_CONFIG);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [runtimes, setRuntimes] = useState<
@@ -95,6 +98,10 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [powerCountdown, setPowerCountdown] =
     useState<PowerCountdownState | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>({ kind: "overview" });
 
@@ -165,6 +172,7 @@ export default function App() {
       try {
         const boot = await api.bootstrap();
         if (!mounted) return;
+        setAppVersion(boot.appVersion || "1.0.2");
         setConfig(boot.config);
         setAccounts(boot.accounts);
         setRuntimes(boot.runtimes);
@@ -173,6 +181,25 @@ export default function App() {
       } catch (err) {
         pushToast(`初始化失败: ${err}`, "error");
       }
+
+      // Silent background update check on startup
+      api
+        .checkForUpdates()
+        .then((res) => {
+          if (!mounted || !res.hasUpdate) return;
+          setUpdateInfo(res);
+          try {
+            const ignored = localStorage.getItem("bdh_ignored_update_version");
+            if (ignored === res.latestVersion) {
+              setUpdateBannerDismissed(true);
+            }
+          } catch {
+            // ignore
+          }
+        })
+        .catch(() => {
+          // Stay silent on offline/network errors during startup
+        });
 
       const u1 = await events.onRuntimeUpdated((snap) => {
         setRuntimes((prev) => ({ ...prev, [snap.accountId]: snap }));
@@ -416,6 +443,33 @@ export default function App() {
     });
   };
 
+  const handleManualCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkForUpdates();
+      setUpdateInfo(res);
+      if (res.hasUpdate) {
+        setUpdateBannerDismissed(false);
+        setUpdateModalOpen(true);
+      } else {
+        pushToast(`当前已是最新版本 (v${res.currentVersion})`);
+      }
+    } catch (err) {
+      pushToast(String(err), "error");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleIgnoreUpdateVersion = (ver: string) => {
+    setUpdateBannerDismissed(true);
+    try {
+      localStorage.setItem("bdh_ignored_update_version", ver);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-ink transition-colors">
       <Sidebar
@@ -424,6 +478,7 @@ export default function App() {
         accounts={accounts}
         runtimes={runtimes}
         errorLogCount={errorLogCount}
+        hasUpdate={Boolean(updateInfo?.hasUpdate)}
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onOpenAddAccount={() => {
@@ -441,6 +496,53 @@ export default function App() {
           countdown={powerCountdown}
           onCancel={() => api.cancelPowerCountdown().catch(() => {})}
         />
+
+        {updateInfo?.hasUpdate && !updateBannerDismissed && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-pink-400/30 bg-gradient-to-r from-pink-500/12 via-sky-500/10 to-pink-500/12 px-6 py-2.5 text-sm">
+            <div className="flex items-center gap-2 text-ink">
+              <Sparkles className="h-4 w-4 shrink-0 text-pink-500" />
+              <span>
+                发现新版本{" "}
+                <strong className="font-mono text-pink-600 dark:text-pink-300">
+                  v{updateInfo.latestVersion}
+                </strong>
+                <span className="ml-1.5 text-xs text-muted">
+                  （当前 v{updateInfo.currentVersion}）
+                </span>
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setUpdateModalOpen(true)}
+                className="surface-card rounded-lg px-3 py-1 text-xs font-semibold text-sub hover:text-ink cursor-pointer"
+              >
+                查看更新日志
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  api
+                    .openExternalUrl(
+                      updateInfo.downloadUrl || updateInfo.releaseUrl
+                    )
+                    .catch(() => {})
+                }
+                className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-[#fb7299] to-[#00aeec] px-3 py-1 text-xs font-semibold text-white hover:brightness-105 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                下载新版
+              </button>
+              <button
+                type="button"
+                onClick={() => setUpdateBannerDismissed(true)}
+                className="rounded-lg p-1 text-muted hover:bg-slate-500/10 hover:text-ink cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
 
         <main className="flex-1 overflow-y-auto px-7 py-6">
           {activeTab.kind === "overview" && (
@@ -522,13 +624,24 @@ export default function App() {
 
           {activeTab.kind === "settings" && (
             <SettingsView
+              appVersion={appVersion}
               config={config}
+              checkingUpdate={checkingUpdate}
+              onCheckUpdate={handleManualCheckUpdate}
               onConfigSaved={setConfig}
               onNotify={pushToast}
             />
           )}
         </main>
       </div>
+
+      {/* Update Details Modal */}
+      <UpdateModal
+        open={updateModalOpen}
+        update={updateInfo}
+        onClose={() => setUpdateModalOpen(false)}
+        onIgnoreVersion={handleIgnoreUpdateVersion}
+      />
 
       {/* Add / Reauth Account Modal */}
       <AddAccountModal

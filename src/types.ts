@@ -183,7 +183,21 @@ export interface PowerCountdownState {
   reason: string;
 }
 
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  assetName: string | null;
+  assetSizeBytes: number | null;
+  publishedAt: string | null;
+}
+
 export interface AppBootstrapState {
+  appVersion: string;
   config: GlobalConfig;
   accounts: AccountSummary[];
   runtimes: Record<string, AccountRuntimeSnapshot>;

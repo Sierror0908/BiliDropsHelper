@@ -15,6 +15,7 @@ import type {
   QrPollDto,
   TaskGroupCandidate,
   TaskProgress,
+  UpdateCheckResult,
 } from "./types";
 
 export const api = {
@@ -96,6 +97,7 @@ export const api = {
   clearLogs: () => invoke<void>("clear_logs"),
   clearClaimedCache: () => invoke<void>("clear_claimed_cache"),
   getVaultPath: () => invoke<string>("get_vault_path"),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
   openExternalUrl: (url: string) => openUrl(url),
 };
 

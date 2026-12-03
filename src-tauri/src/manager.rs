@@ -145,6 +145,7 @@ impl AppManager {
             .map(|h| h.state.clone());
 
         AppBootstrapState {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             config: st.config.clone(),
             accounts: st.accounts.iter().map(StoredAccount::to_summary).collect(),
             runtimes,

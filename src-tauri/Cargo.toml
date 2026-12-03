@@ -1,6 +1,6 @@
 [package]
 name = "bili-drops-helper"
-version = "1.0.1"
+version = "1.0.2"
 description = "Modern multi-account Bilibili Live Drops Miner built with Rust & Tauri v2"
 authors = ["硅谬Sierror (Sierror0908)"]
 edition = "2021"
