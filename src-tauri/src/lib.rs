@@ -234,6 +234,14 @@ async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
     updater::check_latest_release().await
 }
 
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 fn setup_tray(app: &tauri::App, manager: Arc<AppManager>) -> tauri::Result<()> {
     let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let start_all_i = MenuItem::with_id(app, "start_all", "全部开始挂机", true, None::<&str>)?;
@@ -248,11 +256,7 @@ fn setup_tray(app: &tauri::App, manager: Arc<AppManager>) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "show" => {
-                if let Some(w) = app_handle.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                focus_main_window(app_handle);
             }
             "start_all" => {
                 let m = Arc::clone(&mgr_menu);
@@ -283,12 +287,7 @@ fn setup_tray(app: &tauri::App, manager: Arc<AppManager>) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app_handle = tray.app_handle();
-                if let Some(w) = app_handle.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                focus_main_window(tray.app_handle());
             }
         });
 
@@ -301,7 +300,16 @@ fn setup_tray(app: &tauri::App, manager: Arc<AppManager>) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {

@@ -89,7 +89,7 @@ function toggleSet(set: Set<string>, id: string, add: boolean): Set<string> {
 }
 
 export default function App() {
-  const [appVersion, setAppVersion] = useState("1.0.2");
+  const [appVersion, setAppVersion] = useState("1.0.3");
   const [config, setConfig] = useState<GlobalConfig>(DEFAULT_CONFIG);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [runtimes, setRuntimes] = useState<
@@ -172,7 +172,7 @@ export default function App() {
       try {
         const boot = await api.bootstrap();
         if (!mounted) return;
-        setAppVersion(boot.appVersion || "1.0.2");
+        setAppVersion(boot.appVersion || "1.0.3");
         setConfig(boot.config);
         setAccounts(boot.accounts);
         setRuntimes(boot.runtimes);
