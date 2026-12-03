@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
   Bell,
+  ChevronDown,
+  ChevronUp,
   Code2,
   ExternalLink,
+  FileText,
   Heart,
   Info,
   Loader2,
@@ -51,6 +54,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [showLicense, setShowLicense] = useState(false);
 
   useEffect(() => {
     setReconnectDelay(config.reconnectDelaySeconds);
@@ -365,12 +369,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      {/* 4. About & Credits */}
+      {/* 4. About & Credits & MIT License Notice */}
       <section className="surface-card rounded-2xl p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="flex items-center gap-2 text-base font-bold text-ink">
             <Info className="h-4 w-4 text-sky-500" />
-            关于 BiliDropsHelper v1.0.0
+            关于 BiliDropsHelper v1.0.1
           </h3>
           <div className="flex items-center gap-2">
             <button
@@ -414,9 +418,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               及原作者 <strong className="text-ink">mi0e</strong> 与社区贡献者们提供的完整协议研究、Issues 讨论与实践经验，本项目在其基础之上使用 Rust + Tauri v2 重新实现。
             </span>
           </p>
-          <p className="text-xs text-muted">
-            基于 MIT License 开源，仅供个人学习与技术研究使用。
-          </p>
+
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowLicense((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted transition hover:text-ink cursor-pointer"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              MIT 开源许可与版权声明
+              {showLicense ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            {showLicense && (
+              <pre className="surface-card mt-2.5 overflow-x-auto whitespace-pre-wrap rounded-xl p-3.5 font-mono text-xs leading-relaxed text-muted">
+{`MIT License
+
+Copyright (c) 2026 硅谬Sierror (Sierror0908)
+Portions inspired by and adapted from BiliBiliDropsMiner, Copyright (c) 2026 mi0e
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.`}
+              </pre>
+            )}
+          </div>
         </div>
       </section>
     </div>

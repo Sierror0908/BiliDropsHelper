@@ -25,7 +25,7 @@
 ## 🚀 快速开始
 
 ### 直接使用（推荐）
-前往 [Releases](https://github.com/Sierror0908/BiliDropsHelper/releases) 下载 `BiliDropsHelper-v1.0.0-win-x64.exe`，双击即可运行（Windows 10/11 开箱即用）。
+前往 [Releases](https://github.com/Sierror0908/BiliDropsHelper/releases/latest) 下载最新的 `BiliDropsHelper-v*-win-x64.exe`，双击即可运行（Windows 10/11 开箱即用）。
 
 ### 源码构建
 ```bash
