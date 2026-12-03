@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+dist/
+release/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# User secrets / local configs
+*.local.json
+credentials.json
+config.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
