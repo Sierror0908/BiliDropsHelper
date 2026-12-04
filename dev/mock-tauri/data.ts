@@ -43,11 +43,11 @@ export const config: Any = {
   defaultThreadCount: 60,
   reconnectDelaySeconds: 10,
   taskQueryIntervalSeconds: 120,
-  staggerMs: 300,
+  staggerMs: 1000,
   notifyUrls: ["https://sctapi.ftqq.com/SCT000000TmockKEY.send"],
   notifyOnTaskComplete: true,
   notifyOnAuthExpired: true,
-  autoClaimRewards: false,
+  autoClaimRewards: true,
   powerAction: "none",
   powerActionDelaySeconds: 60,
   minimizeToTray: true,
@@ -321,7 +321,7 @@ export const runtimes: Record<string, Any> = {
 // ---- logs ------------------------------------------------------------------
 
 const LOG_TEMPLATES: Array<[string, string | null, string]> = [
-  ["info", null, "BiliDropsHelper v1.0.3 启动完成"],
+  ["info", null, "BiliDropsHelper v1.1.0 启动完成"],
   ["info", null, "已加载 3 个账号，共享直播间 1 个，共享任务 8 个"],
   ["info", "acc_main_01", "Cookie 校验通过：星海拾光 (UID 352718964)"],
   ["info", "acc_alt_02", "Cookie 校验通过：夜雨听风_ (UID 1849203317)"],
@@ -379,4 +379,4 @@ export const logs: Any[] = LOG_TEMPLATES.map(([level, accountId, message], i) =>
   message,
 }));
 
-export const appVersion = "1.0.3";
+export const appVersion = "1.1.0";
