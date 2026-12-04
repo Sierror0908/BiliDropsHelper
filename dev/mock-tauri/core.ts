@@ -263,14 +263,14 @@ const handlers: Record<string, (args: Any) => Any> = {
         hasUpdate: true,
         releaseName: "BiliDropsHelper v1.2.0",
         releaseNotes:
-          "### 性能优化\n- 托盘隐藏时暂停高频 IPC 推送，后台静默零打扰\n- 心跳热路径无锁读配置、Cookie Header 缓存与异步落盘\n- 头像旁路缓存大幅瘦身 state.json；多账号 4 并发校验/刷新\n- 前端细粒度分片订阅 + 日志虚拟滚动\n\n### 界面重构\n- 全新 Calm Workbench 极简工作台（中性炭黑暗色 + 60-30-10 单色克制）\n- 48px 顶部活动栏 + 全宽分段里程碑账号行 + 右侧参数抽屉 + Ctrl+K 命令面板\n- 精简版 5 步聚光灯引导（每步一句话，直击重点）",
+          "### 性能与体积优化\n- 单文件体积由 17.6 MB 瘦身至 9.02 MB（全量 LTO + 符号剥离）\n- 托盘隐藏时暂停高频 IPC 推送，后台静默零打扰\n- 心跳热路径无锁读配置、Cookie Header 缓存与异步落盘\n- 头像旁路缓存大幅瘦身 state.json；多账号 4 并发校验/刷新\n\n### 界面与手感优化\n- 全新三层景深桌面工作台，浅色/深色对比更清晰\n- 全站设置与挂机参数即时自动生效，取消繁琐保存按钮\n- 启停操作 0ms 乐观响应，侧栏收起展开零闪烁",
         releaseUrl: "https://github.com/Sierror0908/BiliDropsHelper/releases/tag/v1.2.0",
         downloadUrl:
           "https://github.com/Sierror0908/BiliDropsHelper/releases/download/v1.2.0/BiliDropsHelper-v1.2.0-win-x64.exe",
         domesticDownloadUrl: "https://wwbbj.lanzout.com/b0j1yeojc",
         domesticDownloadPassword: "1234",
         assetName: "BiliDropsHelper-v1.2.0-win-x64.exe",
-        assetSizeBytes: 14_800_000,
+        assetSizeBytes: 9_456_640,
         publishedAt: "2026-12-04T14:00:00Z",
       };
     }

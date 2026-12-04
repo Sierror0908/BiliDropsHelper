@@ -1,13 +1,5 @@
-import React, { useEffect, useState } from "react";
-import {
-  ArrowRight,
-  Check,
-  CloudDownload,
-  Copy,
-  Download,
-  ExternalLink,
-  Github,
-} from "lucide-react";
+import React from "react";
+import { CloudDownload, Download } from "lucide-react";
 import { api } from "../api";
 import { DOMESTIC_DOWNLOAD_PASSWORD, DOMESTIC_DOWNLOAD_URL } from "../constants";
 import type { UpdateCheckResult } from "../types";
@@ -27,6 +19,43 @@ function formatBytes(bytes: number | null): string | null {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/**
+ * Lightweight, safe renderer for GitHub Release markdown notes (headings + bullets + paragraphs).
+ */
+const ReleaseNotesBody: React.FC<{ notes: string }> = ({ notes }) => {
+  const lines = notes.split(/\r?\n/);
+  return (
+    <div className="surface-subtle max-h-64 space-y-1.5 overflow-y-auto rounded-lg border border-soft px-4 py-3 text-[13px] leading-relaxed text-sub">
+      {lines.map((raw, idx) => {
+        const line = raw.trim();
+        if (!line) return <div key={idx} className="h-1" />;
+        const headingMatch = line.match(/^#{1,4}\s+(.*)$/);
+        if (headingMatch) {
+          return (
+            <div key={idx} className="pt-1 text-[13px] font-semibold text-ink first:pt-0">
+              {headingMatch[1]}
+            </div>
+          );
+        }
+        const bulletMatch = line.match(/^[-*]\s+(.*)$/);
+        if (bulletMatch) {
+          return (
+            <div key={idx} className="flex items-start gap-2 pl-0.5">
+              <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
+              <span className="min-w-0 flex-1 break-words">{bulletMatch[1]}</span>
+            </div>
+          );
+        }
+        return (
+          <p key={idx} className="break-words">
+            {line}
+          </p>
+        );
+      })}
+    </div>
+  );
+};
+
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   open,
   update,
@@ -34,12 +63,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   onIgnoreVersion,
   onNotify,
 }) => {
-  const [copiedPwd, setCopiedPwd] = useState(false);
-
-  useEffect(() => {
-    if (!open) setCopiedPwd(false);
-  }, [open]);
-
   if (!update) return null;
 
   const sizeLabel = formatBytes(update.assetSizeBytes);
@@ -52,21 +75,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const domesticUrl = update.domesticDownloadUrl || DOMESTIC_DOWNLOAD_URL;
   const domesticPwd = update.domesticDownloadPassword || DOMESTIC_DOWNLOAD_PASSWORD;
 
-  const copyPassword = async (silent = false): Promise<boolean> => {
+  const openDomestic = async () => {
+    let copied = false;
     try {
       await navigator.clipboard.writeText(domesticPwd);
-      setCopiedPwd(true);
-      window.setTimeout(() => setCopiedPwd(false), 2000);
-      if (!silent) onNotify?.(`已复制提取码 ${domesticPwd}`);
-      return true;
+      copied = true;
     } catch {
-      if (!silent) onNotify?.(`提取码：${domesticPwd}`, "error");
-      return false;
+      // ignore
     }
-  };
-
-  const openDomestic = async () => {
-    const copied = await copyPassword(true);
     try {
       await api.openExternalUrl(domesticUrl);
       onNotify?.(
@@ -75,17 +91,23 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           : `正在打开蓝奏云（密码 ${domesticPwd}）`
       );
     } catch (err) {
-      onNotify?.(`打开失败：${err}（${domesticUrl}，密码 ${domesticPwd}）`, "error");
+      onNotify?.(`打开失败：${err}`, "error");
     }
   };
 
-  const openUrlSafe = async (url: string) => {
+  const openDirect = async () => {
     try {
-      await api.openExternalUrl(url);
+      await api.openExternalUrl(update.downloadUrl || update.releaseUrl);
     } catch (err) {
       onNotify?.(`打开失败：${err}`, "error");
     }
   };
+
+  const subtitleParts = [
+    `v${update.currentVersion} → v${update.latestVersion}`,
+    sizeLabel,
+    dateLabel,
+  ].filter(Boolean);
 
   return (
     <Modal
@@ -93,11 +115,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       onClose={onClose}
       width="md"
       title={`发现新版本 v${update.latestVersion}`}
-      subtitle={
-        [sizeLabel, dateLabel ? `发布于 ${dateLabel}` : null].filter(Boolean).join(" · ") ||
-        undefined
-      }
-      bodyClassName="p-5 space-y-4"
+      subtitle={<span className="font-mono tabular-nums">{subtitleParts.join(" · ")}</span>}
+      bodyClassName="p-5"
       footer={
         <>
           <button
@@ -106,113 +125,35 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               onIgnoreVersion(update.latestVersion);
               onClose();
             }}
-            className="cursor-pointer text-xs text-muted transition hover:text-ink"
+            className="cursor-pointer text-[12.5px] text-muted transition hover:text-ink"
           >
             忽略此版本
           </button>
-          <button type="button" onClick={onClose} className="btn btn-ghost btn-sm">
-            稍后
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void openDirect()}
+              className="btn btn-secondary btn-sm"
+            >
+              <Download className="h-3.5 w-3.5" />
+              GitHub 直链下载
+            </button>
+            <button
+              type="button"
+              onClick={() => void openDomestic()}
+              className="btn btn-brand btn-sm"
+            >
+              <CloudDownload className="h-3.5 w-3.5" />
+              蓝奏云下载（密码 {domesticPwd}）
+            </button>
+          </div>
         </>
       }
     >
-      {/* Version diff */}
-      <div className="flex items-center gap-2 font-mono text-xs">
-        <span className="surface-subtle rounded px-2 py-0.5 text-muted">
-          v{update.currentVersion}
-        </span>
-        <ArrowRight className="h-3.5 w-3.5 text-muted" />
-        <span className="rounded bg-[#fb7299]/14 px-2 py-0.5 font-semibold text-[#fb7299]">
-          v{update.latestVersion}
-        </span>
-      </div>
-
-      {/* Dual download channels (clean flat hairline cards) */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="flex flex-col justify-between rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)]/45 p-3.5">
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
-                <CloudDownload className="h-4 w-4 text-ink" />
-                蓝奏云网盘
-              </span>
-              <span className="text-[11px] font-medium text-sub">国内推荐</span>
-            </div>
-            <div className="mt-2.5 flex items-center justify-between rounded-md border border-soft bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs">
-              <span className="text-muted">
-                提取密码 <strong className="param-val ml-1">{domesticPwd}</strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => void copyPassword(false)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-sub hover:text-ink"
-              >
-                {copiedPwd ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-500" />
-                    已复制
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    复制
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void openDomestic()}
-            className="btn btn-brand btn-sm mt-3 w-full"
-          >
-            复制密码并打开
-          </button>
-        </div>
-
-        <div className="flex flex-col justify-between rounded-lg border border-soft bg-[var(--bg-subtle)]/45 p-3.5">
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
-                <Github className="h-4 w-4 text-muted" />
-                GitHub Releases
-              </span>
-              <span className="text-[11px] text-muted">官方源</span>
-            </div>
-            {update.assetName && (
-              <p className="mt-2.5 truncate font-mono text-[11px] text-muted">
-                {update.assetName}
-              </p>
-            )}
-          </div>
-
-          <div className="mt-3 flex gap-1.5">
-            <button
-              type="button"
-              onClick={() => void openUrlSafe(update.downloadUrl || update.releaseUrl)}
-              className="btn btn-secondary btn-sm flex-1"
-            >
-              <Download className="h-3.5 w-3.5" />
-              直链下载
-            </button>
-            <button
-              type="button"
-              onClick={() => void openUrlSafe(update.releaseUrl)}
-              aria-label="打开 GitHub 发布页"
-              className="btn btn-secondary btn-sm !px-2"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Release notes */}
-      {update.releaseNotes && (
-        <div className="surface-subtle max-h-52 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-soft p-3.5 text-xs leading-relaxed text-sub">
-          {update.releaseNotes}
-        </div>
+      {update.releaseNotes ? (
+        <ReleaseNotesBody notes={update.releaseNotes} />
+      ) : (
+        <p className="py-4 text-center text-[13px] text-muted">暂无更新说明</p>
       )}
     </Modal>
   );

@@ -7,7 +7,6 @@ import {
   CloudDownload,
   Code2,
   Compass,
-  Copy,
   ExternalLink,
   Info,
   Loader2,
@@ -70,7 +69,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [clearingCache, setClearingCache] = useState(false);
   const [showFormats, setShowFormats] = useState(false);
   const [showLicense, setShowLicense] = useState(false);
-  const [copiedPwd, setCopiedPwd] = useState(false);
 
   // Local text/number state for smooth typing; auto-saved on debounce, blur, or unmount
   const [powerDelayText, setPowerDelayText] = useState(String(config.powerActionDelaySeconds));
@@ -169,17 +167,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     [flushPowerDelay, flushReconnectDelay, flushNotify]
   );
-
-  const handleCopyDomesticPwd = async () => {
-    try {
-      await navigator.clipboard.writeText(DOMESTIC_DOWNLOAD_PASSWORD);
-      setCopiedPwd(true);
-      window.setTimeout(() => setCopiedPwd(false), 2000);
-      onNotify(`已复制提取码 ${DOMESTIC_DOWNLOAD_PASSWORD}`);
-    } catch {
-      onNotify(`提取码：${DOMESTIC_DOWNLOAD_PASSWORD}`, "error");
-    }
-  };
 
   const handleOpenDomesticDownload = async () => {
     let copied = false;
@@ -510,40 +497,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               label="国内下载镜像"
               description={
                 <span>
-                  蓝奏云网盘 · 提取密码{" "}
-                  <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono font-semibold text-ink">
+                  蓝奏云网盘 · 密码{" "}
+                  <span className="font-mono font-semibold text-ink">
                     {DOMESTIC_DOWNLOAD_PASSWORD}
                   </span>
                 </span>
               }
             >
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyDomesticPwd()}
-                  className="btn btn-secondary btn-sm"
-                >
-                  {copiedPwd ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-emerald-500" />
-                      已复制
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      复制密码
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenDomesticDownload()}
-                  className="btn btn-soft-pink btn-sm"
-                >
-                  <CloudDownload className="h-3.5 w-3.5" />
-                  打开蓝奏云
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => void handleOpenDomesticDownload()}
+                className="btn btn-soft-pink btn-sm"
+              >
+                <CloudDownload className="h-3.5 w-3.5" />
+                复制密码并打开
+              </button>
             </SettingRow>
 
             <div className="px-4 py-3.5">

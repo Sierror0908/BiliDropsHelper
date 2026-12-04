@@ -547,7 +547,6 @@ export default function App() {
             update={updateInfo}
             onOpenDetails={() => setUpdateModalOpen(true)}
             onDismiss={() => setUpdateBannerDismissed(true)}
-            onNotify={pushToast}
           />
         )}
 
