@@ -17,7 +17,7 @@ pub const DEFAULT_ROOM_ID: u64 = 23612045;
 pub const DEFAULT_THREAD_COUNT: u32 = 60;
 pub const DEFAULT_RECONNECT_DELAY_SECS: u64 = 8;
 pub const DEFAULT_TASK_QUERY_INTERVAL_SECS: u64 = 5;
-pub const DEFAULT_STAGGER_MS: u64 = 400;
+pub const DEFAULT_STAGGER_MS: u64 = 1000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +87,7 @@ impl Default for GlobalConfig {
             notify_urls: Vec::new(),
             notify_on_task_complete: true,
             notify_on_auth_expired: true,
-            auto_claim_rewards: false,
+            auto_claim_rewards: true,
             power_action: PowerAction::None,
             power_action_delay_seconds: 60,
             minimize_to_tray: true,

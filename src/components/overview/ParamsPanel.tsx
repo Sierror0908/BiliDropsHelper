@@ -105,7 +105,7 @@ export const ParamsPanel: React.FC<ParamsPanelProps> = ({
         sharedTaskIds: parsedTasks,
         defaultThreadCount: draft.threadCount,
         taskQueryIntervalSeconds: clampNumber(draft.refreshSecs, 3, 600, 5),
-        staggerMs: clampNumber(draft.staggerMs, 0, 10000, 400),
+        staggerMs: clampNumber(draft.staggerMs, 0, 10000, 1000),
         autoClaimRewards: draft.autoClaim,
       });
       onConfigSaved(updated);

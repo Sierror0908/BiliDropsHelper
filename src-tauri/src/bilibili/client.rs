@@ -791,7 +791,26 @@ impl BilibiliClient {
             return Vec::new();
         }
         let reward_ids = match self.get_task_progress(&normalized).await {
-            Ok(progresses) => resolve_reward_task_ids(&normalized, &progresses),
+            Ok(progresses) => {
+                // Only hit the claim endpoints for checkpoints that are completed and not yet
+                // claimed; already-claimed / unfinished ones used to cost ~1.5s each, which kept
+                // the UI in "领取中" long after the real rewards were claimed.
+                let pending = |sid: &str| -> bool {
+                    for p in &progresses {
+                        if let Some(cp) = p.check_points.iter().find(|c| c.sid.trim() == sid) {
+                            return cp.is_completed && !cp.is_claimed;
+                        }
+                        if p.check_points.is_empty() && p.task_id.trim() == sid {
+                            return p.is_completed && !p.is_claimed;
+                        }
+                    }
+                    true // unknown to progress -> keep previous behaviour and try it
+                };
+                resolve_reward_task_ids(&normalized, &progresses)
+                    .into_iter()
+                    .filter(|sid| pending(sid))
+                    .collect::<Vec<_>>()
+            }
             Err(_) => resolve_reward_task_ids(&normalized, &[]),
         };
 
@@ -824,7 +843,8 @@ impl BilibiliClient {
                     code: None,
                 }),
             }
-            if idx + 1 < reward_ids.len() {
+            let last_skipped = results.last().is_some_and(|r| r.skipped);
+            if idx + 1 < reward_ids.len() && !last_skipped {
                 tokio::time::sleep(Duration::from_millis(REWARD_CLAIM_INTERVAL_MS)).await;
             }
         }

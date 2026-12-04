@@ -860,7 +860,7 @@ impl AppManager {
     }
 
     pub async fn claim_account_rewards(
-        &self,
+        self: &Arc<Self>,
         account_id: &str,
         specific_task_ids: Option<Vec<String>>,
     ) -> Result<Vec<MissionRewardClaimResult>, String> {
@@ -946,11 +946,17 @@ impl AppManager {
         )
         .await;
 
-        let _ = self.refresh_account_tasks(account_id).await;
+        // Re-sync totalv2 progress in the background so the UI stops showing "领取中" as soon
+        // as the claims themselves are done (the optimistic update above already marked them).
+        let this = Arc::clone(self);
+        let id = account_id.to_string();
+        tokio::spawn(async move {
+            let _ = this.refresh_account_tasks(&id).await;
+        });
         Ok(results)
     }
 
-    pub async fn claim_all_accounts_rewards(&self) -> Vec<MissionRewardClaimResult> {
+    pub async fn claim_all_accounts_rewards(self: &Arc<Self>) -> Vec<MissionRewardClaimResult> {
         let ids: Vec<String> = self
             .state
             .read()

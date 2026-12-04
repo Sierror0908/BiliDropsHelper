@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
+/// Current on-disk schema version (v3 = v1.1.0 defaults: 1000ms stagger, auto-claim on).
+pub const STATE_VERSION: u32 = 3;
+
 /// Missing fields fall back to `Default` so one absent/renamed field never makes the whole
 /// vault unreadable (which would quarantine it and drop every saved account).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +151,7 @@ impl Vault {
         if !self.path.exists() {
             return (
                 PersistedState {
-                    version: 2,
+                    version: STATE_VERSION,
                     config: GlobalConfig::default(),
                     accounts: Vec::new(),
                 },
@@ -185,7 +188,7 @@ impl Vault {
                 };
                 return (
                     PersistedState {
-                        version: 2,
+                        version: STATE_VERSION,
                         config: GlobalConfig::default(),
                         accounts: Vec::new(),
                     },
@@ -196,7 +199,8 @@ impl Vault {
 
         match serde_json::from_str::<PersistedState>(&content) {
             Ok(mut state) => {
-                // One-time migration from v1 defaults to v2 (light theme, 5s refresh, 400ms stagger)
+                let mut migrated = false;
+                // One-time migration from v1 defaults to v2 (light theme, 5s refresh)
                 if state.version < 2 {
                     state.version = 2;
                     if state.config.theme == "dark" {
@@ -205,9 +209,18 @@ impl Vault {
                     if state.config.task_query_interval_seconds == 30 {
                         state.config.task_query_interval_seconds = 5;
                     }
-                    if state.config.stagger_ms == 1000 {
-                        state.config.stagger_ms = 400;
+                    migrated = true;
+                }
+                // v2 -> v3 (v1.1.0): stagger default back to 1000ms, auto-claim on by default.
+                if state.version < 3 {
+                    state.version = 3;
+                    if state.config.stagger_ms == 400 {
+                        state.config.stagger_ms = crate::models::DEFAULT_STAGGER_MS;
                     }
+                    state.config.auto_claim_rewards = true;
+                    migrated = true;
+                }
+                if migrated {
                     let _ = self.save(&state);
                 }
                 (state, None)
@@ -225,7 +238,7 @@ impl Vault {
                 );
                 (
                     PersistedState {
-                        version: 2,
+                        version: STATE_VERSION,
                         config: GlobalConfig::default(),
                         accounts: Vec::new(),
                     },

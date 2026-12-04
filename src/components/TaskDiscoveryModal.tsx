@@ -52,10 +52,8 @@ export const TaskDiscoveryModal: React.FC<TaskDiscoveryModalProps> = ({
       const found = await api.discoverTasks(rid, previewRef.current);
       if (req !== reqRef.current) return;
       setGroups(found);
-      const activeIdx = found.findIndex((g) => g.active);
-      setSelectedIdx(
-        new Set(activeIdx >= 0 ? [activeIdx] : found.length > 0 ? [0] : [])
-      );
+      // Select every discovered task group by default (user can still deselect).
+      setSelectedIdx(new Set(found.map((_, i) => i)));
     } catch (err) {
       if (req !== reqRef.current) return;
       setErrorMsg(String(err));
