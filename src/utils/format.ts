@@ -39,7 +39,21 @@ export interface TaskStatsSummary {
   overallPercent: number;
 }
 
+// Derived-data caches keyed by the (immutable) tasks array of a runtime snapshot.
+// Snapshots are replaced wholesale on every backend update, so identity is a
+// reliable cache key and unchanged accounts never recompute.
+const statsCache = new WeakMap<TaskProgress[], TaskStatsSummary>();
+const groupsCache = new WeakMap<TaskProgress[], VisualTaskGroup[]>();
+
 export function computeTaskStats(tasks: TaskProgress[]): TaskStatsSummary {
+  const cached = statsCache.get(tasks);
+  if (cached) return cached;
+  const result = computeTaskStatsUncached(tasks);
+  statsCache.set(tasks, result);
+  return result;
+}
+
+function computeTaskStatsUncached(tasks: TaskProgress[]): TaskStatsSummary {
   if (!tasks.length) {
     return {
       totalMilestones: 0,
@@ -119,6 +133,14 @@ const DURATION_PREFIX_RE = /^(.+?)(\d+)\s*分钟$/;
  * into unified milestone timelines for clean visual progression (resolves #28).
  */
 export function buildVisualTaskGroups(tasks: TaskProgress[]): VisualTaskGroup[] {
+  const cached = groupsCache.get(tasks);
+  if (cached) return cached;
+  const result = buildVisualTaskGroupsUncached(tasks);
+  groupsCache.set(tasks, result);
+  return result;
+}
+
+function buildVisualTaskGroupsUncached(tasks: TaskProgress[]): VisualTaskGroup[] {
   const groups: VisualTaskGroup[] = [];
   const flatBuckets = new Map<string, TaskProgress[]>();
   const flatOrder: { kind: "bucket"; prefix: string }[] = [];
@@ -222,12 +244,78 @@ function hasDistinctCheckpoint(task: TaskProgress): boolean {
   );
 }
 
+const idleCache = new Map<string, AccountRuntimeSnapshot>();
+
+/** Returns the runtime snapshot, or a *stable* idle placeholder (safe for memoization). */
 export function getRuntimeOrIdle(
   runtimes: Record<string, AccountRuntimeSnapshot>,
   accountId: string
 ): AccountRuntimeSnapshot {
+  const rt = runtimes[accountId];
+  if (rt) return rt;
+  let idle = idleCache.get(accountId);
+  if (!idle) {
+    idle = makeIdleRuntime(accountId);
+    idleCache.set(accountId, idle);
+  }
+  return idle;
+}
+
+export function isRuntimeActive(rt: AccountRuntimeSnapshot): boolean {
+  return rt.status === "running" || rt.status === "starting";
+}
+
+export type AccountStatusKey =
+  | "running"
+  | "starting"
+  | "stopping"
+  | "completed"
+  | "error"
+  | "expired"
+  | "idle";
+
+export interface AccountStatusInfo {
+  key: AccountStatusKey;
+  label: string;
+}
+
+/** Single source of truth for the human-readable account status shown across the UI. */
+export function getAccountStatus(
+  authStatus: string,
+  rt: AccountRuntimeSnapshot
+): AccountStatusInfo {
+  if (authStatus === "expired") return { key: "expired", label: "登录失效" };
+  switch (rt.status) {
+    case "running":
+      return { key: "running", label: "挂机中" };
+    case "starting":
+      return { key: "starting", label: "启动中" };
+    case "stopping":
+      return { key: "stopping", label: "停止中" };
+    case "completed":
+      return { key: "completed", label: "已完成" };
+    case "error":
+      return { key: "error", label: "出错" };
+    default:
+      return { key: "idle", label: "未运行" };
+  }
+}
+
+/** Parses a numeric input value, falling back when empty / invalid, and clamping. */
+export function clampNumber(
+  raw: string | number,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(n) || String(raw).trim() === "") return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function makeIdleRuntime(accountId: string): AccountRuntimeSnapshot {
   return (
-    runtimes[accountId] ?? {
+    {
       accountId,
       status: "idle",
       errorMessage: null,

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -38,10 +38,7 @@ export const ProgressRing: React.FC<ProgressRingProps> = ({
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
   const offset = circumference - (clamped / 100) * circumference;
-  const gradId = useMemo(
-    () => `ring-grad-${Math.random().toString(36).slice(2, 8)}`,
-    []
-  );
+  const gradId = `ring-grad-${useId().replace(/:/g, "")}`;
 
   return (
     <div
@@ -68,7 +65,7 @@ export const ProgressRing: React.FC<ProgressRingProps> = ({
           fill="none"
           stroke="currentColor"
           strokeWidth={strokeWidth}
-          className="text-slate-200 dark:text-slate-800"
+          style={{ color: "var(--track)" }}
         />
         <circle
           cx={size / 2}
@@ -115,12 +112,22 @@ export const WatchSparkline: React.FC<WatchSparklineProps> = ({
   compact = false,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const gradId = useMemo(
-    () => `spark-grad-${Math.random().toString(36).slice(2, 8)}`,
-    []
-  );
+  const gradId = `spark-grad-${useId().replace(/:/g, "")}`;
+  // Measure the real rendered width so the chart fills its container instead of
+  // being letter-boxed inside a fixed viewBox.
+  const [hostEl, setHostEl] = useState<HTMLDivElement | null>(null);
+  const [measured, setMeasured] = useState(0);
 
-  const width = compact ? 220 : 440;
+  useEffect(() => {
+    if (!hostEl) return;
+    const update = () => setMeasured(Math.round(hostEl.clientWidth));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(hostEl);
+    return () => ro.disconnect();
+  }, [hostEl]);
+
+  const width = measured > 0 ? measured : compact ? 220 : 440;
   const padX = compact ? 4 : 10;
   const padY = compact ? 6 : 12;
 
@@ -167,7 +174,7 @@ export const WatchSparkline: React.FC<WatchSparklineProps> = ({
     hoverIdx !== null ? points[hoverIdx] : points[points.length - 1];
 
   return (
-    <div className="relative select-none">
+    <div ref={setHostEl} className="relative select-none">
       {!compact && activePoint && (
         <div className="mb-1.5 flex items-center justify-between text-sm text-muted">
           <span className="flex items-center gap-2">
@@ -211,7 +218,7 @@ export const WatchSparkline: React.FC<WatchSparklineProps> = ({
               cy={pt.y}
               r={hoverIdx === i ? 4.8 : 0}
               fill="#fb7299"
-              stroke="#ffffff"
+              stroke="var(--ring-surface)"
               strokeWidth={2}
             />
           ))}
@@ -235,7 +242,7 @@ export const WatchSparkline: React.FC<WatchSparklineProps> = ({
 interface TaskBoardProps {
   tasks: TaskProgress[];
   speedMultiplier: number;
-  claimingIds: Set<string>;
+  claimingIds: ReadonlySet<string>;
   accountClaiming?: boolean;
   onClaimTask: (taskIds: string[]) => void;
 }
@@ -315,7 +322,7 @@ const TaskGroupCard: React.FC<{
   expanded: boolean;
   onToggle: () => void;
   speedMultiplier: number;
-  claimingIds: Set<string>;
+  claimingIds: ReadonlySet<string>;
   accountClaiming: boolean;
   onClaimTask: (taskIds: string[]) => void;
 }> = ({
@@ -339,11 +346,20 @@ const TaskGroupCard: React.FC<{
   const eta = !allCompleted ? estimateEta(remaining, speedMultiplier) : null;
 
   return (
-    <div className="surface-card rounded-2xl p-4 shadow-xs transition hover:shadow-sm">
+    <div className="card p-4">
       {/* Clickable Summary Header */}
       <div
         onClick={onToggle}
-        className="flex flex-wrap items-center justify-between gap-3 cursor-pointer select-none"
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggle();
+          }
+        }}
+        className="flex flex-wrap items-center justify-between gap-3 cursor-pointer select-none rounded-lg"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <span className="text-muted">
@@ -393,7 +409,7 @@ const TaskGroupCard: React.FC<{
               e.stopPropagation();
               onClaimTask(claimableMilestones.map((m) => m.id));
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-pink-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-95 disabled:opacity-60 cursor-pointer"
+            className="btn btn-reward btn-sm"
           >
             {groupClaiming ? (
               <>
@@ -412,7 +428,7 @@ const TaskGroupCard: React.FC<{
 
       {/* Unified Progress Track (always visible even when collapsed!) */}
       <div className="mt-3 pl-6">
-        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+        <div className="h-2.5 w-full overflow-hidden rounded-full bg-track">
           <div
             className={`h-full rounded-full transition-all duration-700 ease-out ${
               allClaimed
@@ -479,7 +495,7 @@ const TaskGroupCard: React.FC<{
                       type="button"
                       disabled={isClaiming || accountClaiming}
                       onClick={() => onClaimTask([m.id])}
-                      className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-amber-400 active:scale-95 disabled:opacity-60 cursor-pointer"
+                      className="btn btn-reward btn-sm !h-7 shrink-0"
                     >
                       {isClaiming || accountClaiming ? (
                         <>
@@ -501,7 +517,7 @@ const TaskGroupCard: React.FC<{
                 </div>
 
                 <div className="mt-2.5 flex items-center gap-2">
-                  <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div className="h-2 flex-1 overflow-hidden rounded-full bg-track">
                     <div
                       className={`h-full rounded-full transition-all duration-500 ${
                         m.isClaimed

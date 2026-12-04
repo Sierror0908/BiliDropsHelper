@@ -4,9 +4,10 @@ use crate::bilibili::task_discovery::fetch_live_task_groups;
 use crate::bilibili::tasks::normalize_task_ids;
 use crate::models::{
     AccountProfile, AccountRuntimeSnapshot, AccountSummary, AccountUpdatePayload,
-    AppBootstrapState, AuthStatus, GlobalConfig, LogEntry, MinerStatus, MissionRewardClaimResult,
-    PowerAction, PowerCountdownState, QrChallengeDto, QrPollDto, RoomRuntimeStats,
-    TaskGroupCandidate, TaskProgress, WatchHistoryPoint, MAX_ROOM_COUNT, MAX_THREAD_COUNT,
+    AppBootstrapState, AuthStatus, GlobalConfig, LiveRoomInfo, LogEntry, MinerStatus,
+    MissionRewardClaimResult, PowerAction, PowerCountdownState, QrChallengeDto, QrPollDto,
+    RoomRuntimeStats, TaskGroupCandidate, TaskProgress, WatchHistoryPoint, MAX_ROOM_COUNT,
+    MAX_THREAD_COUNT,
 };
 use crate::notifier::MultiPlatformNotifier;
 use crate::power::{cancel_os_shutdown, execute_power_action};
@@ -14,8 +15,8 @@ use crate::redact::sanitize_text;
 use crate::vault::{PersistedState, StoredAccount, Vault};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, RwLock};
@@ -26,8 +27,28 @@ use uuid::Uuid;
 const MAX_LOG_ENTRIES: usize = 600;
 const MAX_HISTORY_POINTS: usize = 120;
 const LOGIN_WATCHDOG_SECS: u64 = 60;
+/// Heartbeat-driven runtime changes are coalesced and flushed at most this often per account.
+const RUNTIME_EMIT_INTERVAL_MS: u64 = 250;
+/// Rooms whose metadata failed to load are retried this often by the monitor loop.
+const ROOM_RESOLVE_RETRY_SECS: u64 = 60;
+/// Room title / live status are refreshed this often while mining.
+const ROOM_META_REFRESH_SECS: u64 = 300;
+const STOP_JOIN_TIMEOUT_SECS: u64 = 5;
+const AUTO_CLAIM_BASE_BACKOFF_SECS: u64 = 120;
+const AUTO_CLAIM_MAX_BACKOFF_SECS: u64 = 1800;
+
+/// Delay before re-attempting an auto-claim that already failed `attempts` times:
+/// 2 min, 4 min, 8 min … capped at 30 min.
+fn auto_claim_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(10);
+    let secs = AUTO_CLAIM_BASE_BACKOFF_SECS.saturating_mul(1u64 << shift);
+    Duration::from_secs(secs.min(AUTO_CLAIM_MAX_BACKOFF_SECS))
+}
 
 struct RunningAccountHandle {
+    /// Unique per start; lets a finishing loop tell whether it still owns the account's
+    /// registry entry / runtime snapshot or has been replaced by a newer run.
+    run_id: u64,
     cancel: CancellationToken,
     client: BilibiliClient,
     join: JoinHandle<()>,
@@ -51,6 +72,11 @@ pub struct AppManager {
     power_countdown: Mutex<Option<PowerCountdownHandle>>,
     power_triggered_this_run: Mutex<bool>,
     mission_probe_at: Mutex<HashMap<(String, String), tokio::time::Instant>>,
+    run_seq: AtomicU64,
+    dirty_runtimes: StdMutex<HashSet<String>>,
+    persist_lock: Mutex<()>,
+    /// True only while a `shutdown /s` issued by this app may still be pending.
+    os_shutdown_pending: AtomicBool,
 }
 
 impl AppManager {
@@ -75,6 +101,23 @@ impl AppManager {
             power_countdown: Mutex::new(None),
             power_triggered_this_run: Mutex::new(false),
             mission_probe_at: Mutex::new(HashMap::new()),
+            run_seq: AtomicU64::new(1),
+            dirty_runtimes: StdMutex::new(HashSet::new()),
+            persist_lock: Mutex::new(()),
+            os_shutdown_pending: AtomicBool::new(false),
+        });
+
+        // Coalesced runtime-updated emitter (heartbeats would otherwise emit a full snapshot
+        // per session per heartbeat). Holds only a Weak ref so it never keeps the manager alive.
+        let weak = Arc::downgrade(&mgr);
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(RUNTIME_EMIT_INTERVAL_MS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(mgr) = weak.upgrade() else { break };
+                mgr.flush_dirty_runtimes().await;
+            }
         });
 
         if let Some(msg) = warn {
@@ -121,16 +164,47 @@ impl AppManager {
         let _ = self.app.emit("accounts-updated", &summaries);
     }
 
+    fn dirty_set(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.dirty_runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Emits the account's runtime snapshot immediately (status transitions, task refreshes).
     async fn emit_runtime(&self, account_id: &str) {
-        let snap = self.runtimes.read().await.get(account_id).cloned();
-        if let Some(s) = snap {
-            let _ = self.app.emit("runtime-updated", &s);
+        self.dirty_set().remove(account_id);
+        if let Some(s) = self.runtimes.read().await.get(account_id) {
+            let _ = self.app.emit("runtime-updated", s);
+        }
+    }
+
+    /// Schedules a coalesced emit for high-frequency counters (heartbeats, active sessions).
+    fn mark_runtime_dirty(&self, account_id: &str) {
+        self.dirty_set().insert(account_id.to_string());
+    }
+
+    async fn flush_dirty_runtimes(&self) {
+        let ids: Vec<String> = self.dirty_set().drain().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let rts = self.runtimes.read().await;
+        for id in ids {
+            if let Some(s) = rts.get(&id) {
+                let _ = self.app.emit("runtime-updated", s);
+            }
         }
     }
 
     async fn persist_state(&self) -> Result<(), String> {
+        // Snapshot + write under one lock so an older snapshot can never land after a newer one.
+        let _guard = self.persist_lock.lock().await;
         let snapshot = self.state.read().await.clone();
         self.vault.save(&snapshot)
+    }
+
+    pub async fn minimize_to_tray(&self) -> bool {
+        self.state.read().await.config.minimize_to_tray
     }
 
     pub async fn bootstrap(&self) -> AppBootstrapState {
@@ -416,6 +490,10 @@ impl AppManager {
             st.accounts.retain(|a| a.id != account_id);
         }
         self.runtimes.write().await.remove(account_id);
+        self.mission_probe_at
+            .lock()
+            .await
+            .retain(|(acc, _), _| acc != account_id);
         self.persist_state().await?;
         self.emit_accounts().await;
         Ok(())
@@ -925,7 +1003,11 @@ impl AppManager {
     // ==================== Multi-Account Mining Engine ====================
 
     pub async fn start_account(self: &Arc<Self>, account_id: &str) -> Result<(), String> {
-        if self.running.lock().await.contains_key(account_id) {
+        // Hold the registry lock from the duplicate check until the handle is inserted: two
+        // concurrent starts can't both spawn a loop, and a loop that fails instantly can't try
+        // to deregister itself before it has been registered.
+        let mut running = self.running.lock().await;
+        if running.contains_key(account_id) {
             return Err("该账号已经在挂机运行中".into());
         }
 
@@ -1007,6 +1089,7 @@ impl AppManager {
         }
         self.emit_runtime(account_id).await;
 
+        let run_id = self.run_seq.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         let mgr = Arc::clone(self);
@@ -1015,6 +1098,7 @@ impl AppManager {
 
         let join = tokio::spawn(async move {
             mgr.run_account_loop(
+                run_id,
                 acc_id,
                 label,
                 client_clone,
@@ -1027,9 +1111,10 @@ impl AppManager {
             .await;
         });
 
-        self.running.lock().await.insert(
+        running.insert(
             account_id.to_string(),
             RunningAccountHandle {
+                run_id,
                 cancel,
                 client,
                 join,
@@ -1044,18 +1129,38 @@ impl AppManager {
 
         let handle = self.running.lock().await.remove(account_id);
         if let Some(h) = handle {
-            {
-                let mut rts = self.runtimes.write().await;
-                if let Some(rt) = rts.get_mut(account_id) {
-                    rt.status = MinerStatus::Stopping;
-                }
-            }
-            self.emit_runtime(account_id).await;
+            self.set_runtime_status(account_id, MinerStatus::Stopping).await;
             h.cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(5), h.join).await;
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(STOP_JOIN_TIMEOUT_SECS);
+            Self::join_or_abort(h.join, deadline).await;
         }
+        self.finalize_stopped(account_id).await;
+        Ok(())
+    }
 
+    async fn set_runtime_status(&self, account_id: &str, status: MinerStatus) {
+        if let Some(rt) = self.runtimes.write().await.get_mut(account_id) {
+            rt.status = status;
+        }
+        self.emit_runtime(account_id).await;
+    }
+
+    /// Waits for a cancelled account loop to wind down; aborts it if it overstays the deadline
+    /// (e.g. stuck in a slow request) so it can't keep running in the background.
+    async fn join_or_abort(mut join: JoinHandle<()>, deadline: tokio::time::Instant) {
+        if tokio::time::timeout_at(deadline, &mut join).await.is_err() {
+            join.abort();
+        }
+    }
+
+    /// Marks a stopped account idle, unless it was already restarted in the meantime.
+    async fn finalize_stopped(&self, account_id: &str) {
         {
+            let running = self.running.lock().await;
+            if running.contains_key(account_id) {
+                return;
+            }
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(account_id) {
                 rt.status = MinerStatus::Idle;
@@ -1066,7 +1171,33 @@ impl AppManager {
             }
         }
         self.emit_runtime(account_id).await;
-        Ok(())
+    }
+
+    /// Called by an account loop when it ends: deregisters run `run_id` and resets its runtime
+    /// snapshot. Returns false (touching nothing) if a newer run of the account replaced it.
+    async fn finish_run(&self, account_id: &str, run_id: u64) -> bool {
+        {
+            let mut running = self.running.lock().await;
+            match running.get(account_id) {
+                Some(h) if h.run_id != run_id => return false,
+                Some(_) => {
+                    running.remove(account_id);
+                }
+                None => {}
+            }
+            let mut rts = self.runtimes.write().await;
+            if let Some(rt) = rts.get_mut(account_id) {
+                if !matches!(rt.status, MinerStatus::Error | MinerStatus::Completed) {
+                    rt.status = MinerStatus::Idle;
+                }
+                rt.active_sessions = 0;
+                for r in &mut rt.rooms {
+                    r.active_sessions = 0;
+                }
+            }
+        }
+        self.emit_runtime(account_id).await;
+        true
     }
 
     pub async fn start_all_accounts(self: &Arc<Self>) -> Vec<(String, Result<(), String>)> {
@@ -1088,17 +1219,46 @@ impl AppManager {
         results
     }
 
+    /// Cancels every running account at once and waits for them concurrently (bounded by a
+    /// single shared deadline) instead of up to 5 s per account in sequence.
     pub async fn stop_all_accounts(&self) {
         self.cancel_power_countdown().await;
-        let ids: Vec<String> = self.running.lock().await.keys().cloned().collect();
-        for id in ids {
-            let _ = self.stop_account(&id).await;
+        let handles: Vec<(String, RunningAccountHandle)> =
+            self.running.lock().await.drain().collect();
+        for (id, h) in &handles {
+            h.cancel.cancel();
+            self.set_runtime_status(id, MinerStatus::Stopping).await;
         }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(STOP_JOIN_TIMEOUT_SECS);
+        for (id, h) in handles {
+            Self::join_or_abort(h.join, deadline).await;
+            self.finalize_stopped(&id).await;
+        }
+    }
+
+    pub async fn refresh_all_tasks(&self) -> usize {
+        let ids: Vec<String> = self
+            .state
+            .read()
+            .await
+            .accounts
+            .iter()
+            .filter(|a| a.has_cookie())
+            .map(|a| a.id.clone())
+            .collect();
+        let mut ok = 0;
+        for id in ids {
+            if self.refresh_account_tasks(&id).await.is_ok() {
+                ok += 1;
+            }
+        }
+        ok
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn run_account_loop(
         self: Arc<Self>,
+        run_id: u64,
         account_id: String,
         label: String,
         client: BilibiliClient,
@@ -1109,18 +1269,24 @@ impl AppManager {
         cancel: CancellationToken,
     ) {
         // 1. Verify login before launching sessions
-        let profile = match client.get_profile().await {
+        let profile_res = client.get_profile().await;
+        if cancel.is_cancelled() {
+            // Stopped while verifying: don't touch status/snapshot owned by the stop path.
+            self.finish_run(&account_id, run_id).await;
+            return;
+        }
+        let profile = match profile_res {
             Ok(Some(p)) => p,
             Ok(None) => {
                 self.handle_auth_expired(&account_id, &label, "Cookie 已失效，无法启动")
                     .await;
-                self.running.lock().await.remove(&account_id);
+                self.finish_run(&account_id, run_id).await;
                 return;
             }
             Err(err) => {
                 self.mark_account_error(&account_id, &label, format!("登录校验失败: {err}"))
                     .await;
-                self.running.lock().await.remove(&account_id);
+                self.finish_run(&account_id, run_id).await;
                 return;
             }
         };
@@ -1151,9 +1317,14 @@ impl AppManager {
         )
         .await;
 
-        // 2. Fetch room metadata & initial GuardActive watch-time baselines
-        let mut room_infos = HashMap::new();
+        // 2. Fetch room metadata & initial GuardActive watch-time baselines.
+        // Runtime stats stay keyed by the *configured* room id (sessions report under it);
+        // the resolved real room id (short-id rooms differ) is only used for API calls.
+        let mut room_infos: HashMap<u64, LiveRoomInfo> = HashMap::new();
         for &rid in &room_ids {
+            if cancel.is_cancelled() {
+                break;
+            }
             match client.get_live_room_info(rid).await {
                 Ok(info) => {
                     if info.live_status != 1 {
@@ -1172,21 +1343,17 @@ impl AppManager {
                         .get_live_watch_time(info.room_id, info.ruid)
                         .await
                         .ok();
-                    {
+                    self.apply_room_info(&account_id, rid, &info).await;
+                    if let Some(wt) = baseline {
                         let mut rts = self.runtimes.write().await;
-                        if let Some(rt) = rts.get_mut(&account_id) {
-                            if let Some(r) = rt.rooms.iter_mut().find(|r| r.room_id == rid) {
-                                r.room_id = info.room_id;
-                                r.title = info.title.clone();
-                                r.uname = info.uname.clone();
-                                r.live_status = info.live_status;
-                                if let Some(wt) = baseline {
-                                    r.watch_baseline_secs = Some(wt.watch_time);
-                                    r.watch_current_secs = Some(wt.watch_time);
-                                    if r.uname.is_empty() && !wt.rusername.is_empty() {
-                                        r.uname = wt.rusername;
-                                    }
-                                }
+                        if let Some(r) = rts
+                            .get_mut(&account_id)
+                            .and_then(|rt| rt.rooms.iter_mut().find(|r| r.room_id == rid))
+                        {
+                            r.watch_baseline_secs = Some(wt.watch_time);
+                            r.watch_current_secs = Some(wt.watch_time);
+                            if r.uname.is_empty() && !wt.rusername.is_empty() {
+                                r.uname = wt.rusername;
                             }
                         }
                     }
@@ -1202,6 +1369,11 @@ impl AppManager {
                     .await;
                 }
             }
+        }
+
+        if cancel.is_cancelled() {
+            self.finish_run(&account_id, run_id).await;
+            return;
         }
 
         {
@@ -1259,12 +1431,10 @@ impl AppManager {
             let acc_label = label.clone();
             let cli = client.clone();
             let token = cancel.clone();
-            let room_ruids: Vec<(u64, u64)> = room_infos
-                .values()
-                .map(|i| (i.room_id, i.ruid))
-                .collect();
+            let monitor_rooms = room_ids.clone();
+            let monitor_infos = room_infos.clone();
             tokio::spawn(async move {
-                mgr.run_monitor_loop(acc_id, acc_label, cli, room_ruids, token)
+                mgr.run_monitor_loop(acc_id, acc_label, cli, monitor_rooms, monitor_infos, token)
                     .await;
             })
         };
@@ -1275,8 +1445,12 @@ impl AppManager {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(LOGIN_WATCHDOG_SECS)) => {
-                    match client.get_profile().await {
-                        Ok(Some(p)) if p.uid == expected_uid => {}
+                    let probe = client.get_login_uid().await;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    match probe {
+                        Ok(Some(uid)) if uid == expected_uid => {}
                         Ok(Some(_)) => {
                             self.handle_auth_expired(&account_id, &label, "Cookie 所属账号发生变化，已自动停止").await;
                             cancel.cancel();
@@ -1295,33 +1469,21 @@ impl AppManager {
             }
         }
 
-        // Cleanly cancel & await all child Tokio tasks
+        // Cleanly cancel & abort all child Tokio tasks
         cancel.cancel();
         for task in child_tasks {
             task.abort();
         }
 
-        {
-            let mut rts = self.runtimes.write().await;
-            if let Some(rt) = rts.get_mut(&account_id) {
-                if !matches!(rt.status, MinerStatus::Error | MinerStatus::Completed) {
-                    rt.status = MinerStatus::Idle;
-                }
-                rt.active_sessions = 0;
-                for r in &mut rt.rooms {
-                    r.active_sessions = 0;
-                }
-            }
+        if self.finish_run(&account_id, run_id).await {
+            self.log(
+                "info",
+                Some(account_id),
+                Some(label),
+                "所有挂机连接已安全停止",
+            )
+            .await;
         }
-        self.emit_runtime(&account_id).await;
-        self.running.lock().await.remove(&account_id);
-        self.log(
-            "info",
-            Some(account_id),
-            Some(label),
-            "所有挂机连接已安全停止",
-        )
-        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1339,6 +1501,7 @@ impl AppManager {
         let identity = SessionIdentity::random();
         let primary = session_no == 1;
         let mut counted_active = false;
+        let mut enter_failures: u32 = 0;
         let mut session = None;
 
         while !cancel.is_cancelled() {
@@ -1376,11 +1539,15 @@ impl AppManager {
                     client.live_trace_enter(&room_info, &identity).await
                 }
                 .await;
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 let verbose = self.state.read().await.config.verbose_logs;
 
                 match enter_res {
                     Ok(s) => {
+                        enter_failures = 0;
                         wait_secs = s.heartbeat_interval.max(5);
                         session = Some(s);
                         if !counted_active {
@@ -1417,12 +1584,23 @@ impl AppManager {
                             )
                             .await;
                         }
+                        // Room metadata (area ids) may be stale, e.g. the streamer switched
+                        // area; re-fetch it after repeated enter failures instead of retrying
+                        // forever with the cached copy.
+                        enter_failures += 1;
+                        if enter_failures >= 3 {
+                            enter_failures = 0;
+                            cached_room = None;
+                        }
                         wait_secs = reconnect_delay.max(5);
                     }
                 }
             } else if let Some(ref mut s) = session {
                 let t0 = tokio::time::Instant::now();
                 let hb_res = client.live_trace_heartbeat(s, &identity).await;
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 let verbose = self.state.read().await.config.verbose_logs;
                 match hb_res {
@@ -1464,10 +1642,9 @@ impl AppManager {
                 _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
             }
         }
-
-        if counted_active {
-            self.adjust_active_sessions(&account_id, room_id, -1).await;
-        }
+        // No decrement on exit: a session only exits on cancellation, and the stop/finish path
+        // resets the counters. Decrementing here could hit a newer run's counters after a
+        // quick stop→start.
     }
 
     async fn adjust_active_sessions(&self, account_id: &str, room_id: u64, delta: i32) {
@@ -1488,7 +1665,7 @@ impl AppManager {
                 }
             }
         }
-        self.emit_runtime(account_id).await;
+        self.mark_runtime_dirty(account_id);
     }
 
     async fn record_latency(&self, account_id: &str, latency_ms: u64) {
@@ -1527,7 +1704,49 @@ impl AppManager {
                 }
             }
         }
-        self.emit_runtime(account_id).await;
+        self.mark_runtime_dirty(account_id);
+    }
+
+    async fn apply_room_info(&self, account_id: &str, room_id: u64, info: &LiveRoomInfo) {
+        let mut rts = self.runtimes.write().await;
+        if let Some(r) = rts
+            .get_mut(account_id)
+            .and_then(|rt| rt.rooms.iter_mut().find(|r| r.room_id == room_id))
+        {
+            r.title = info.title.clone();
+            if !info.uname.is_empty() {
+                r.uname = info.uname.clone();
+            }
+            r.live_status = info.live_status;
+        }
+    }
+
+    /// Sends notifications and logs failures (previously discarded silently).
+    async fn send_notifications(
+        &self,
+        urls: &[String],
+        title: &str,
+        body: &str,
+        account_id: Option<String>,
+        label: Option<String>,
+    ) {
+        let results = self.notifier.notify_all(urls, title, body).await;
+        let total = results.len();
+        let failed: Vec<String> = results.into_iter().filter_map(|(_, r)| r.err()).collect();
+        if !failed.is_empty() {
+            self.log(
+                "warn",
+                account_id,
+                label,
+                format!(
+                    "通知推送失败（{}/{} 个渠道）: {}",
+                    failed.len(),
+                    total,
+                    failed.join("；")
+                ),
+            )
+            .await;
+        }
     }
 
     async fn run_monitor_loop(
@@ -1535,12 +1754,16 @@ impl AppManager {
         account_id: String,
         label: String,
         client: BilibiliClient,
-        room_ruids: Vec<(u64, u64)>,
+        room_ids: Vec<u64>,
+        mut room_infos: HashMap<u64, LiveRoomInfo>,
         cancel: CancellationToken,
     ) {
         let mut notified_completed: HashSet<String> = HashSet::new();
-        let mut auto_claimed_sids: HashSet<String> = HashSet::new();
+        // sid -> (failed attempts so far, last attempt) for auto-claim retry with backoff
+        let mut auto_claim_attempts: HashMap<String, (u32, tokio::time::Instant)> = HashMap::new();
         let started_instant = tokio::time::Instant::now();
+        let mut last_resolve_attempt = started_instant;
+        let mut last_meta_refresh = started_instant;
 
         while !cancel.is_cancelled() {
             // Read latest config live on every tick (enables live task discovery/editing #44!)
@@ -1563,11 +1786,52 @@ impl AppManager {
                 )
             };
 
+            // 0. Resolve rooms whose metadata failed at startup (they'd otherwise never get
+            //    watch-time tracking) and periodically refresh title / live status.
+            let full_refresh =
+                last_meta_refresh.elapsed() >= Duration::from_secs(ROOM_META_REFRESH_SECS);
+            let retry_missing = last_resolve_attempt.elapsed()
+                >= Duration::from_secs(ROOM_RESOLVE_RETRY_SECS)
+                && room_ids.iter().any(|r| !room_infos.contains_key(r));
+            if full_refresh || retry_missing {
+                last_resolve_attempt = tokio::time::Instant::now();
+                if full_refresh {
+                    last_meta_refresh = last_resolve_attempt;
+                }
+                for &rid in &room_ids {
+                    if !full_refresh && room_infos.contains_key(&rid) {
+                        continue;
+                    }
+                    let Ok(info) = client.get_live_room_info(rid).await else {
+                        continue;
+                    };
+                    let prev_status = room_infos.get(&rid).map(|i| i.live_status);
+                    if prev_status.is_some_and(|s| s != info.live_status) {
+                        let msg = if info.live_status == 1 {
+                            format!("直播间 {rid} ({}) 已开播", info.title)
+                        } else {
+                            format!(
+                                "直播间 {rid} ({}) 已下播 (live_status={})，时长可能不会增长",
+                                info.title, info.live_status
+                            )
+                        };
+                        let level = if info.live_status == 1 { "info" } else { "warn" };
+                        self.log(level, Some(account_id.clone()), Some(label.clone()), msg)
+                            .await;
+                    }
+                    self.apply_room_info(&account_id, rid, &info).await;
+                    room_infos.insert(rid, info);
+                }
+            }
+
             // 1. Poll GuardActive watch time for each room
             let elapsed_real_secs = started_instant.elapsed().as_secs().max(1) as f64;
             let mut total_gained = 0u64;
-            for &(rid, ruid) in &room_ruids {
-                if let Ok(wt) = client.get_live_watch_time(rid, ruid).await {
+            for &rid in &room_ids {
+                let Some(info) = room_infos.get(&rid) else {
+                    continue;
+                };
+                if let Ok(wt) = client.get_live_watch_time(info.room_id, info.ruid).await {
                     let mut rts = self.runtimes.write().await;
                     if let Some(rt) = rts.get_mut(&account_id) {
                         if let Some(r) = rt.rooms.iter_mut().find(|r| r.room_id == rid) {
@@ -1612,16 +1876,34 @@ impl AppManager {
                                         "账号: {label}\n任务: {}\n进度: {}/{}",
                                         p.task_name, p.cur_value, p.limit_value
                                     );
-                                    let _ = self
-                                        .notifier
-                                        .notify_all(&notify_urls, "Bilibili 掉宝任务完成", &body)
+                                    // Don't stall the monitor tick on slow notification channels.
+                                    let mgr = Arc::clone(&self);
+                                    let urls = notify_urls.clone();
+                                    let acc_id = account_id.clone();
+                                    let acc_label = label.clone();
+                                    tokio::spawn(async move {
+                                        mgr.send_notifications(
+                                            &urls,
+                                            "Bilibili 掉宝任务完成",
+                                            &body,
+                                            Some(acc_id),
+                                            Some(acc_label),
+                                        )
                                         .await;
+                                    });
                                 }
                             }
                         }
 
                         // Optional Auto-Claim for completed but unclaimed checkpoints!
+                        // Failed claims are retried with exponential backoff instead of being
+                        // given up for the rest of the run.
                         if auto_claim {
+                            let now = tokio::time::Instant::now();
+                            let is_due = |sid: &str| match auto_claim_attempts.get(sid) {
+                                None => true,
+                                Some((n, at)) => now.duration_since(*at) >= auto_claim_backoff(*n),
+                            };
                             let mut claim_targets = Vec::new();
                             for p in &progresses {
                                 if !p.check_points.is_empty() {
@@ -1629,21 +1911,24 @@ impl AppManager {
                                         if cp.is_completed
                                             && !cp.is_claimed
                                             && !cp.sid.is_empty()
-                                            && !auto_claimed_sids.contains(&cp.sid)
+                                            && is_due(&cp.sid)
                                         {
                                             claim_targets.push(cp.sid.clone());
                                         }
                                     }
                                 } else if p.is_completed
                                     && !p.is_claimed
-                                    && !auto_claimed_sids.contains(&p.task_id)
+                                    && !p.task_id.is_empty()
+                                    && is_due(&p.task_id)
                                 {
                                     claim_targets.push(p.task_id.clone());
                                 }
                             }
                             if !claim_targets.is_empty() {
                                 for tid in &claim_targets {
-                                    auto_claimed_sids.insert(tid.clone());
+                                    let entry = auto_claim_attempts.entry(tid.clone()).or_insert((0, now));
+                                    entry.0 = entry.0.saturating_add(1);
+                                    entry.1 = now;
                                 }
                                 self.log(
                                     "info",
@@ -1700,6 +1985,9 @@ impl AppManager {
             }
 
             // 3. Update runtime snapshot + sparkline history + zero-growth warning
+            if cancel.is_cancelled() {
+                break;
+            }
             let now_ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1880,10 +2168,28 @@ impl AppManager {
                     mgr.stop_all_accounts().await;
                 }
                 PowerAction::Shutdown | PowerAction::Sleep => {
-                    if let Err(err) = execute_power_action(&action) {
-                        mgr.log("error", None, None, format!("执行电源操作失败: {err}"))
-                            .await;
-                        *mgr.power_triggered_this_run.lock().await = false;
+                    // std::process::Command blocks (Sleep blocks until the PC resumes), so keep
+                    // it off the async worker threads.
+                    let act = action.clone();
+                    let res = tokio::task::spawn_blocking(move || execute_power_action(&act))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("电源操作线程异常: {e}")));
+                    match res {
+                        Ok(()) => {
+                            if action == PowerAction::Shutdown {
+                                // `shutdown /s /t 5`: only abortable for a few seconds. Clear the
+                                // flag afterwards so a later stop can't abort a shutdown the user
+                                // schedules themselves (e.g. after aborting ours manually).
+                                mgr.os_shutdown_pending.store(true, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                                mgr.os_shutdown_pending.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        Err(err) => {
+                            mgr.log("error", None, None, format!("执行电源操作失败: {err}"))
+                                .await;
+                            *mgr.power_triggered_this_run.lock().await = false;
+                        }
                     }
                 }
                 PowerAction::None => {}
@@ -1901,8 +2207,14 @@ impl AppManager {
                 false
             }
         };
-        cancel_os_shutdown();
-        if cancelled {
+        // Only abort an OS shutdown this app scheduled; never one the user set up themselves.
+        let aborted_os_shutdown = if self.os_shutdown_pending.swap(false, Ordering::SeqCst) {
+            let _ = tokio::task::spawn_blocking(cancel_os_shutdown).await;
+            true
+        } else {
+            false
+        };
+        if cancelled || aborted_os_shutdown {
             let _ = self.app.emit(
                 "power-countdown",
                 &PowerCountdownState {
@@ -1949,14 +2261,14 @@ impl AppManager {
             (st.config.notify_urls.clone(), st.config.notify_on_auth_expired)
         };
         if should_notify && !notify_urls.is_empty() {
-            let _ = self
-                .notifier
-                .notify_all(
-                    &notify_urls,
-                    "BiliDropsHelper 登录凭据已失效",
-                    &format!("账号 {label}: {message}，请打开应用重新扫码。"),
-                )
-                .await;
+            self.send_notifications(
+                &notify_urls,
+                "BiliDropsHelper 登录凭据已失效",
+                &format!("账号 {label}: {message}，请打开应用重新扫码。"),
+                Some(account_id.to_string()),
+                Some(label.to_string()),
+            )
+            .await;
         }
     }
 
@@ -2012,5 +2324,21 @@ impl HasCookieExt for StoredAccount {
             .as_ref()
             .map(|s| !s.is_empty())
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_claim_backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn auto_claim_backoff_grows_and_caps() {
+        assert_eq!(auto_claim_backoff(0), Duration::from_secs(120));
+        assert_eq!(auto_claim_backoff(1), Duration::from_secs(120));
+        assert_eq!(auto_claim_backoff(2), Duration::from_secs(240));
+        assert_eq!(auto_claim_backoff(3), Duration::from_secs(480));
+        assert_eq!(auto_claim_backoff(5), Duration::from_secs(1800));
+        assert_eq!(auto_claim_backoff(u32::MAX), Duration::from_secs(1800));
     }
 }

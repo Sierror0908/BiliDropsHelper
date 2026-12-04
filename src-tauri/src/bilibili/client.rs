@@ -21,9 +21,9 @@ use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFE
 use reqwest::Method;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
@@ -98,23 +98,65 @@ pub struct BilibiliClient {
     cookie_header: Arc<RwLock<String>>,
     bili_jct: Arc<RwLock<String>>,
     wbi_cache: Arc<RwLock<Option<(String, String)>>>,
+    /// Single-flight guard so concurrent sessions don't all hit `nav` on a WBI cache miss.
+    wbi_refresh: Arc<Mutex<()>>,
+}
+
+/// One process-wide connection pool / TLS config. Cookies are sent as explicit per-request
+/// headers (no cookie store), so sharing the pool between accounts cannot mix credentials;
+/// it only avoids re-initialising TLS and a fresh pool for every verify/refresh/claim call.
+fn shared_http() -> Result<reqwest::Client, String> {
+    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = HTTP.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(64)
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+    Ok(HTTP.get_or_init(|| client).clone())
+}
+
+fn parse_profile_from_nav(payload: &Value) -> Option<AccountProfile> {
+    let data = payload.get("data").and_then(Value::as_object)?;
+    if !data.get("isLogin").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let uid = data.get("mid").and_then(Value::as_u64).unwrap_or(0);
+    if uid == 0 {
+        return None;
+    }
+    let str_field = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some(AccountProfile {
+        uid,
+        uname: str_field("uname"),
+        face: str_field("face"),
+        avatar_data_url: None,
+        level: data
+            .get("level_info")
+            .and_then(|l| l.get("current_level"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+        vip_status: data.get("vipStatus").and_then(Value::as_u64).unwrap_or(0) as u32,
+    })
 }
 
 impl BilibiliClient {
     pub fn new(cookie: &str) -> Result<Self, String> {
         let (_map, cookie_header, bili_jct) = build_cookie_state(cookie);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(64)
-            .build()
-            .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-
         Ok(Self {
-            http,
+            http: shared_http()?,
             cookie_header: Arc::new(RwLock::new(cookie_header)),
             bili_jct: Arc::new(RwLock::new(bili_jct)),
             wbi_cache: Arc::new(RwLock::new(None)),
+            wbi_refresh: Arc::new(Mutex::new(())),
         })
     }
 
@@ -224,57 +266,32 @@ impl BilibiliClient {
 
     pub async fn get_profile(&self) -> Result<Option<AccountProfile>, String> {
         let payload = self.nav().await?;
-        let data = match payload.get("data").and_then(Value::as_object) {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(mut profile) = parse_profile_from_nav(&payload) else {
+            return Ok(None);
         };
-        let is_login = data.get("isLogin").and_then(Value::as_bool).unwrap_or(false);
-        if !is_login {
-            return Ok(None);
-        }
-        let uid = data.get("mid").and_then(Value::as_u64).unwrap_or(0);
-        if uid == 0 {
-            return Ok(None);
-        }
-        let uname = data
-            .get("uname")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let face = data
-            .get("face")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let level = data
-            .get("level_info")
-            .and_then(|l| l.get("current_level"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
-        let vip_status = data
-            .get("vipStatus")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
 
         // Also opportunistically cache WBI keys from nav payload!
         if let Ok(keys) = parse_wbi_keys_from_nav(&payload) {
             *self.wbi_cache.write().await = Some(keys);
         }
 
-        let avatar_data_url = if !face.is_empty() {
-            self.fetch_avatar_data_url(&face).await.ok()
-        } else {
-            None
-        };
+        if !profile.face.is_empty() {
+            profile.avatar_data_url = self.fetch_avatar_data_url(&profile.face).await.ok();
+        }
+        Ok(Some(profile))
+    }
 
-        Ok(Some(AccountProfile {
-            uid,
-            uname,
-            face,
-            avatar_data_url,
-            level,
-            vip_status,
-        }))
+    /// Lightweight login probe for the periodic watchdog: same `nav` call as `get_profile`
+    /// but skips re-downloading the avatar image every minute.
+    pub async fn get_login_uid(&self) -> Result<Option<u64>, String> {
+        let payload = self.nav().await?;
+        let profile = parse_profile_from_nav(&payload);
+        if profile.is_some() {
+            if let Ok(keys) = parse_wbi_keys_from_nav(&payload) {
+                *self.wbi_cache.write().await = Some(keys);
+            }
+        }
+        Ok(profile.map(|p| p.uid))
     }
 
     pub async fn fetch_avatar_data_url(&self, face_url: &str) -> Result<String, String> {
@@ -313,6 +330,11 @@ impl BilibiliClient {
     }
 
     async fn get_wbi_keys(&self) -> Result<(String, String), String> {
+        if let Some(cached) = self.wbi_cache.read().await.clone() {
+            return Ok(cached);
+        }
+        let _guard = self.wbi_refresh.lock().await;
+        // Another task may have refreshed the keys while we waited for the guard.
         if let Some(cached) = self.wbi_cache.read().await.clone() {
             return Ok(cached);
         }
@@ -370,7 +392,17 @@ impl BilibiliClient {
             if retry > 0 || is_rate_limited_payload(&last_payload) {
                 break;
             }
-            *self.wbi_cache.write().await = None;
+            // Invalidate only the keys this request used, so a burst of failing sessions
+            // doesn't keep discarding keys another session has just refreshed.
+            {
+                let mut cache = self.wbi_cache.write().await;
+                if cache
+                    .as_ref()
+                    .is_some_and(|(i, s)| *i == img_key && *s == sub_key)
+                {
+                    *cache = None;
+                }
+            }
         }
         Ok(last_payload)
     }
@@ -797,5 +829,36 @@ impl BilibiliClient {
             }
         }
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_profile_from_nav_and_rejects_logged_out() {
+        let payload = serde_json::json!({
+            "code": 0,
+            "data": {
+                "isLogin": true,
+                "mid": 42,
+                "uname": "测试",
+                "face": "https://i0.hdslb.com/face.jpg",
+                "level_info": {"current_level": 6},
+                "vipStatus": 1
+            }
+        });
+        let p = parse_profile_from_nav(&payload).expect("logged in");
+        assert_eq!(p.uid, 42);
+        assert_eq!(p.uname, "测试");
+        assert_eq!(p.level, 6);
+        assert_eq!(p.vip_status, 1);
+        assert!(p.avatar_data_url.is_none());
+
+        let logged_out = serde_json::json!({"code": -101, "data": {"isLogin": false}});
+        assert!(parse_profile_from_nav(&logged_out).is_none());
+        let zero_mid = serde_json::json!({"code": 0, "data": {"isLogin": true, "mid": 0}});
+        assert!(parse_profile_from_nav(&zero_mid).is_none());
     }
 }

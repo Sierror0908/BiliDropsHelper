@@ -137,16 +137,7 @@ async fn refresh_account_tasks(
 
 #[tauri::command]
 async fn refresh_all_tasks(state: State<'_, AppState>) -> Result<usize, String> {
-    let boot = state.manager.bootstrap().await;
-    let mut ok = 0;
-    for acc in boot.accounts {
-        if acc.has_cookie {
-            if state.manager.refresh_account_tasks(&acc.id).await.is_ok() {
-                ok += 1;
-            }
-        }
-    }
-    Ok(ok)
+    Ok(state.manager.refresh_all_tasks().await)
 }
 
 #[tauri::command]
@@ -314,7 +305,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let manager = AppManager::new(app.handle().clone())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
             let mgr_tray = Arc::clone(&manager);
             let _ = setup_tray(app, mgr_tray);
 
@@ -335,9 +326,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let minimize = tauri::async_runtime::block_on(async {
-                    state.manager.bootstrap().await.config.minimize_to_tray
-                });
+                let minimize = tauri::async_runtime::block_on(state.manager.minimize_to_tray());
                 if minimize {
                     api.prevent_close();
                     let _ = window.hide();

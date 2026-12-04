@@ -1,13 +1,17 @@
-use crate::models::{AccountProfile, AccountSummary, AuthStatus, GlobalConfig};
+use crate::models::{AccountProfile, AccountSummary, AuthStatus, GlobalConfig, DEFAULT_THREAD_COUNT};
 use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
+/// Missing fields fall back to `Default` so one absent/renamed field never makes the whole
+/// vault unreadable (which would quarantine it and drop every saved account).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StoredAccount {
     pub id: String,
     pub label: String,
@@ -25,8 +29,30 @@ pub struct StoredAccount {
     pub cookie_scheme: String, // "dpapi" | "plain"
     pub cookie_saved_at: Option<String>,
     pub created_at: String,
-    #[serde(default)]
     pub claimed_task_ids: Vec<String>,
+}
+
+impl Default for StoredAccount {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            notes: String::new(),
+            enabled: true,
+            use_global_config: true,
+            room_ids: Vec::new(),
+            task_ids: Vec::new(),
+            thread_count: DEFAULT_THREAD_COUNT,
+            auto_claim_override: None,
+            profile: None,
+            auth_status: AuthStatus::Unknown,
+            cookie_encrypted: None,
+            cookie_scheme: "dpapi".into(),
+            cookie_saved_at: None,
+            created_at: String::new(),
+            claimed_task_ids: Vec::new(),
+        }
+    }
 }
 
 impl StoredAccount {
@@ -79,6 +105,7 @@ impl StoredAccount {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct PersistedState {
     pub version: u32,
     pub config: GlobalConfig,
@@ -87,6 +114,9 @@ pub struct PersistedState {
 
 pub struct Vault {
     path: PathBuf,
+    /// Set when an existing state file could not be read nor moved aside; saving would
+    /// overwrite the user's real data with an empty state, so writes are refused.
+    write_blocked: AtomicBool,
 }
 
 impl Vault {
@@ -98,12 +128,16 @@ impl Vault {
         fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
         Ok(Self {
             path: dir.join("state.json"),
+            write_blocked: AtomicBool::new(false),
         })
     }
 
     #[cfg(test)]
     pub fn with_path(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            write_blocked: AtomicBool::new(false),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -122,13 +156,36 @@ impl Vault {
             );
         }
 
-        let content = match fs::read_to_string(&self.path) {
+        // Retry transient failures (AV scanners / sync tools briefly locking the file).
+        let mut read_result = fs::read_to_string(&self.path);
+        for _ in 0..3 {
+            if read_result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            read_result = fs::read_to_string(&self.path);
+        }
+
+        let content = match read_result {
             Ok(c) => c,
             Err(err) => {
-                let warn = format!("读取配置文件失败，使用默认配置: {err}");
+                // Never silently overwrite an unreadable vault with defaults on next save.
+                let stamp = Utc::now().format("%Y%m%d%H%M%S");
+                let backup = self
+                    .path
+                    .with_file_name(format!("state.json.unreadable-{stamp}"));
+                let warn = if fs::rename(&self.path, &backup).is_ok() {
+                    format!(
+                        "读取配置文件失败，已备份至 {} 并使用默认配置: {err}",
+                        backup.display()
+                    )
+                } else {
+                    self.write_blocked.store(true, Ordering::SeqCst);
+                    format!("读取配置文件失败，本次运行不会写入配置以免覆盖原文件，请重启应用: {err}")
+                };
                 return (
                     PersistedState {
-                        version: 1,
+                        version: 2,
                         config: GlobalConfig::default(),
                         accounts: Vec::new(),
                     },
@@ -168,7 +225,7 @@ impl Vault {
                 );
                 (
                     PersistedState {
-                        version: 1,
+                        version: 2,
                         config: GlobalConfig::default(),
                         accounts: Vec::new(),
                     },
@@ -180,6 +237,9 @@ impl Vault {
 
     /// Atomic write: temp file -> sync_all -> replace target (#46, #53).
     pub fn save(&self, state: &PersistedState) -> Result<(), String> {
+        if self.write_blocked.load(Ordering::SeqCst) {
+            return Err("配置文件读取失败，已暂停写入以保护原有数据，请重启应用".to_string());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
@@ -386,6 +446,33 @@ mod tests {
         assert_eq!(loaded.accounts.len(), 1);
         assert_eq!(loaded.accounts[0].get_cookie().unwrap().as_deref(), Some(secret));
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn loads_state_with_missing_fields_without_quarantine() {
+        let tmp_dir = std::env::temp_dir().join(format!("bdh_vault_compat_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("state.json");
+        // Minimal/older layout: config lacks most keys, account lacks several fields.
+        fs::write(
+            &path,
+            r#"{"version":2,"config":{"sharedRoomIds":[1017]},"accounts":[{"id":"a1","label":"主号","cookie_encrypted":null,"auth_status":"valid"}]}"#,
+        )
+        .unwrap();
+        let vault = Vault::with_path(path.clone());
+        let (loaded, warn) = vault.load();
+        assert!(warn.is_none(), "unexpected warn: {warn:?}");
+        assert!(path.exists());
+        assert_eq!(loaded.config.shared_room_ids, vec![1017]);
+        assert_eq!(loaded.accounts.len(), 1);
+        let acc = &loaded.accounts[0];
+        assert_eq!(acc.label, "主号");
+        assert!(acc.enabled);
+        assert!(acc.use_global_config);
+        assert_eq!(acc.thread_count, DEFAULT_THREAD_COUNT);
+        assert_eq!(acc.cookie_scheme, "dpapi");
+        assert_eq!(acc.auth_status, AuthStatus::Valid);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

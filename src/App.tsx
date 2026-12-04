@@ -1,49 +1,36 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Download, Sparkles, X, XCircle } from "lucide-react";
-import { api, events } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "./api";
 import { AccountDetailView } from "./components/AccountDetailView";
 import { AddAccountModal } from "./components/AddAccountModal";
 import { LogsView } from "./components/LogsView";
-import { OverviewDashboard } from "./components/OverviewDashboard";
+import { OverviewDashboard } from "./components/overview/OverviewDashboard";
 import { PowerCountdownBanner } from "./components/PowerCountdownBanner";
 import { Sidebar, type ActiveTab } from "./components/Sidebar";
 import { SettingsView } from "./components/SettingsView";
 import { TaskDiscoveryModal } from "./components/TaskDiscoveryModal";
+import { Toaster, useToasts } from "./components/Toaster";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal } from "./components/UpdateModal";
+import { useAppData } from "./hooks/useAppData";
 import type {
-  AccountRuntimeSnapshot,
   AccountSummary,
   GlobalConfig,
-  LogEntry,
   MissionRewardClaimResult,
-  PowerCountdownState,
   UpdateCheckResult,
 } from "./types";
 import { getRuntimeOrIdle } from "./utils/format";
 
-const DEFAULT_CONFIG: GlobalConfig = {
-  sharedRoomIds: [23612045],
-  sharedTaskIds: [],
-  defaultThreadCount: 60,
-  reconnectDelaySeconds: 8,
-  taskQueryIntervalSeconds: 5,
-  staggerMs: 400,
-  notifyUrls: [],
-  notifyOnTaskComplete: true,
-  notifyOnAuthExpired: true,
-  autoClaimRewards: false,
-  powerAction: "none",
-  powerActionDelaySeconds: 60,
-  minimizeToTray: true,
-  theme: "light",
-  developerMode: false,
-  verboseLogs: false,
-};
+const IGNORED_UPDATE_KEY = "bdh_ignored_update_version";
+const FALLBACK_ROOM_ID = 23612045;
 
-interface ToastItem {
-  id: number;
-  message: string;
-  kind: "info" | "error";
+export interface AccountActions {
+  start: (accountId: string) => void;
+  stop: (accountId: string) => void;
+  refresh: (accountId: string) => void;
+  claim: (accountId: string, taskIds?: string[]) => void;
+  verify: (accountId: string) => void;
+  reauth: (account: AccountSummary) => void;
+  select: (accountId: string) => void;
 }
 
 function summarizeClaimToast(results: MissionRewardClaimResult[]): {
@@ -73,59 +60,53 @@ function summarizeClaimToast(results: MissionRewardClaimResult[]): {
     };
   }
   if (alreadyClaimed > 0) {
-    return {
-      message: `所选 ${alreadyClaimed} 个奖励均已领取`,
-      kind: "info",
-    };
+    return { message: `所选 ${alreadyClaimed} 个奖励均已领取`, kind: "info" };
   }
   return { message: "当前暂无满足条件的待领奖励", kind: "info" };
 }
 
-function toggleSet(set: Set<string>, id: string, add: boolean): Set<string> {
-  const next = new Set(set);
-  if (add) next.add(id);
-  else next.delete(id);
-  return next;
+function readIgnoredVersion(): string | null {
+  try {
+    return localStorage.getItem(IGNORED_UPDATE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** Dev-only: `?theme=dark|light` overrides the saved theme (used for mock screenshots). */
+function devThemeOverride(): "light" | "dark" | null {
+  if (!import.meta.env.DEV) return null;
+  const t = new URLSearchParams(window.location.search).get("theme");
+  return t === "dark" || t === "light" ? t : null;
+}
+
+/** Dev-only: `?view=logs|settings|account:<id>` deep link (used for mock screenshots). */
+function devInitialTab(): ActiveTab {
+  if (!import.meta.env.DEV) return { kind: "overview" };
+  const v = new URLSearchParams(window.location.search).get("view") ?? "";
+  if (v === "logs" || v === "settings") return { kind: v };
+  if (v.startsWith("account:")) return { kind: "account", accountId: v.slice(8) };
+  return { kind: "overview" };
 }
 
 export default function App() {
-  const [appVersion, setAppVersion] = useState("1.0.3");
-  const [config, setConfig] = useState<GlobalConfig>(DEFAULT_CONFIG);
-  const [accounts, setAccounts] = useState<AccountSummary[]>([]);
-  const [runtimes, setRuntimes] = useState<
-    Record<string, AccountRuntimeSnapshot>
-  >({});
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [powerCountdown, setPowerCountdown] =
-    useState<PowerCountdownState | null>(null);
+  const { toasts, push: pushToast, dismiss: dismissToast } = useToasts();
+  const data = useAppData((msg) => pushToast(msg, "error"));
+  const { config, accounts, runtimes, logs, configRef, accountsRef, setConfig } = data;
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>(devInitialTab);
+
+  // ---- Update check ----
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>({ kind: "overview" });
+  // ---- Busy flags for every async action, keyed e.g. "refresh:<id>", "all:claim" ----
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const [claimingIds, setClaimingIds] = useState<ReadonlySet<string>>(() => new Set());
 
-  // Fine-grained loading feedback states for every async action
-  const [refreshingAll, setRefreshingAll] = useState(false);
-  const [claimingAll, setClaimingAll] = useState(false);
-  const [togglingAll, setTogglingAll] = useState(false);
-  const [refreshingAccounts, setRefreshingAccounts] = useState<Set<string>>(
-    new Set()
-  );
-  const [claimingAccounts, setClaimingAccounts] = useState<Set<string>>(
-    new Set()
-  );
-  const [verifyingAccounts, setVerifyingAccounts] = useState<Set<string>>(
-    new Set()
-  );
-  const [togglingAccounts, setTogglingAccounts] = useState<Set<string>>(
-    new Set()
-  );
-  const [claimingIds, setClaimingIds] = useState<Set<string>>(new Set());
-
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-
-  // Modals
+  // ---- Modals ----
   const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [reauthTarget, setReauthTarget] = useState<AccountSummary | null>(null);
   const [discoverModal, setDiscoverModal] = useState<{
@@ -136,314 +117,244 @@ export default function App() {
   }>({
     open: false,
     targetAccountId: null,
-    defaultRoomId: 23612045,
+    defaultRoomId: FALLBACK_ROOM_ID,
     description: "主页共享任务列表",
   });
 
-  const theme: "light" | "dark" = config.theme === "dark" ? "dark" : "light";
+  // ---- Theme ----
+  const themeOverride = useMemo(devThemeOverride, []);
+  const theme: "light" | "dark" =
+    themeOverride ?? (config.theme === "dark" ? "dark" : "light");
 
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === "dark") {
-      root.classList.add("dark");
-      root.classList.remove("light");
-    } else {
-      root.classList.remove("dark");
-      root.classList.add("light");
-    }
+    root.classList.toggle("dark", theme === "dark");
+    root.classList.toggle("light", theme !== "dark");
   }, [theme]);
 
-  const pushToast = useCallback(
-    (message: string, kind: "info" | "error" = "info") => {
-      const id = Date.now() + Math.random();
-      setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 3800);
-    },
-    []
-  );
-
-  useEffect(() => {
-    let mounted = true;
-    const unlisteners: (() => void)[] = [];
-
-    (async () => {
-      try {
-        const boot = await api.bootstrap();
-        if (!mounted) return;
-        setAppVersion(boot.appVersion || "1.0.3");
-        setConfig(boot.config);
-        setAccounts(boot.accounts);
-        setRuntimes(boot.runtimes);
-        setLogs(boot.logs);
-        setPowerCountdown(boot.powerCountdown);
-      } catch (err) {
-        pushToast(`初始化失败: ${err}`, "error");
-      }
-
-      // Silent background update check on startup
-      api
-        .checkForUpdates()
-        .then((res) => {
-          if (!mounted || !res.hasUpdate) return;
-          setUpdateInfo(res);
-          try {
-            const ignored = localStorage.getItem("bdh_ignored_update_version");
-            if (ignored === res.latestVersion) {
-              setUpdateBannerDismissed(true);
-            }
-          } catch {
-            // ignore
-          }
-        })
-        .catch(() => {
-          // Stay silent on offline/network errors during startup
-        });
-
-      const u1 = await events.onRuntimeUpdated((snap) => {
-        setRuntimes((prev) => ({ ...prev, [snap.accountId]: snap }));
-      });
-      const u2 = await events.onAccountsUpdated((list) => {
-        setAccounts(list);
-      });
-      const u3 = await events.onConfigUpdated((cfg) => {
-        setConfig(cfg);
-      });
-      const u4 = await events.onLogEntry((entry) => {
-        setLogs((prev) => {
-          const next = [...prev, entry];
-          return next.length > 600 ? next.slice(next.length - 600) : next;
-        });
-      });
-      const u5 = await events.onPowerCountdown((st) => {
-        setPowerCountdown(st.active ? st : null);
-      });
-
-      if (!mounted) {
-        u1();
-        u2();
-        u3();
-        u4();
-        u5();
-      } else {
-        unlisteners.push(u1, u2, u3, u4, u5);
-      }
-    })();
-
-    return () => {
-      mounted = false;
-      unlisteners.forEach((fn) => fn());
-    };
-  }, [pushToast]);
-
-  const handleToggleTheme = async () => {
-    const nextTheme = theme === "dark" ? "light" : "dark";
-    const nextCfg = { ...config, theme: nextTheme };
+  const handleToggleTheme = useCallback(async () => {
+    const latest = configRef.current;
+    const nextCfg = { ...latest, theme: latest.theme === "dark" ? "light" : "dark" };
     setConfig(nextCfg);
     try {
-      await api.updateGlobalConfig(nextCfg);
-    } catch {
-      // Ignore save race
+      setConfig(await api.updateGlobalConfig(nextCfg));
+    } catch (err) {
+      pushToast(`主题保存失败: ${err}`, "error");
     }
-  };
+  }, [configRef, setConfig, pushToast]);
 
-  const errorLogCount = useMemo(
-    () => logs.filter((l) => l.level === "error").length,
-    [logs]
-  );
+  // ---- Silent background update check on startup ----
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .checkForUpdates()
+      .then((res) => {
+        if (cancelled || !res.hasUpdate) return;
+        setUpdateInfo(res);
+        if (readIgnoredVersion() === res.latestVersion) setUpdateBannerDismissed(true);
+      })
+      .catch(() => {
+        // Stay silent on offline/network errors during startup
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
+  // ---- If the selected account disappears (removed from tray / elsewhere), go home ----
   const selectedAccount = useMemo(() => {
     if (activeTab.kind !== "account") return null;
     return accounts.find((a) => a.id === activeTab.accountId) ?? null;
   }, [activeTab, accounts]);
 
-  const handleStartAccount = async (accountId: string) => {
-    setTogglingAccounts((s) => toggleSet(s, accountId, true));
-    try {
-      await api.startAccount(accountId);
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setTogglingAccounts((s) => toggleSet(s, accountId, false));
+  useEffect(() => {
+    if (data.booted && activeTab.kind === "account" && !selectedAccount) {
+      setActiveTab({ kind: "overview" });
     }
-  };
+  }, [data.booted, activeTab, selectedAccount]);
 
-  const handleStopAccount = async (accountId: string) => {
-    setTogglingAccounts((s) => toggleSet(s, accountId, true));
-    try {
-      await api.stopAccount(accountId);
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setTogglingAccounts((s) => toggleSet(s, accountId, false));
-    }
-  };
+  const errorLogCount = useMemo(
+    () => logs.reduce((n, l) => (l.level === "error" ? n + 1 : n), 0),
+    [logs]
+  );
 
-  const handleStartAll = async () => {
-    setTogglingAll(true);
-    try {
-      const res = await api.startAllAccounts();
-      const errs = res.filter(([, e]) => e !== null);
-      if (errs.length === 0) {
-        pushToast(`已启动全部 ${res.length} 个账号`);
-      } else {
-        pushToast(`部分启动失败: ${errs[0][1]}`, "error");
-      }
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setTogglingAll(false);
-    }
-  };
+  // ---- Async action plumbing (stable callbacks so memoized cards don't re-render) ----
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
 
-  const handleStopAll = async () => {
-    setTogglingAll(true);
-    try {
-      await api.stopAllAccounts();
-      pushToast("已停止全部账号");
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setTogglingAll(false);
-    }
-  };
-
-  const handleRefreshAll = async () => {
-    setRefreshingAll(true);
-    try {
-      const count = await api.refreshAllTasks();
-      pushToast(`已刷新 ${count} 个账号的任务进度`);
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setRefreshingAll(false);
-    }
-  };
-
-  const handleRefreshOne = async (accountId: string) => {
-    setRefreshingAccounts((s) => toggleSet(s, accountId, true));
-    try {
-      await api.refreshAccountTasks(accountId);
-      pushToast("任务进度已刷新");
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setRefreshingAccounts((s) => toggleSet(s, accountId, false));
-    }
-  };
-
-  const handleVerifyOne = async (accountId: string) => {
-    setVerifyingAccounts((s) => toggleSet(s, accountId, true));
-    try {
-      const a = await api.verifyAccount(accountId);
-      pushToast(
-        a.authStatus === "valid"
-          ? "登录状态有效"
-          : "登录已失效，请重新扫码",
-        a.authStatus === "valid" ? "info" : "error"
-      );
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setVerifyingAccounts((s) => toggleSet(s, accountId, false));
-    }
-  };
-
-  const handleClaimAccount = async (
-    accountId: string,
-    specificTaskIds?: string[]
-  ) => {
-    const ids = specificTaskIds ?? [];
-    setClaimingAccounts((s) => toggleSet(s, accountId, true));
-    if (ids.length > 0) {
-      setClaimingIds((prev) => {
-        const next = new Set(prev);
-        ids.forEach((id) => next.add(id));
-        return next;
-      });
-    }
-    try {
-      const results = await api.claimAccountRewards(
-        accountId,
-        specificTaskIds ?? null
-      );
-      const summary = summarizeClaimToast(results);
-      pushToast(summary.message, summary.kind);
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setClaimingAccounts((s) => toggleSet(s, accountId, false));
-      if (ids.length > 0) {
-        setClaimingIds((prev) => {
-          const next = new Set(prev);
-          ids.forEach((id) => next.delete(id));
+  const runBusy = useCallback(
+    async <T,>(key: string, fn: () => Promise<T>): Promise<T | undefined> => {
+      if (busyRef.current.has(key)) return undefined;
+      setBusy((s) => new Set(s).add(key));
+      try {
+        return await fn();
+      } catch (err) {
+        pushToast(String(err), "error");
+        return undefined;
+      } finally {
+        setBusy((s) => {
+          const next = new Set(s);
+          next.delete(key);
           return next;
         });
       }
-    }
-  };
+    },
+    [pushToast]
+  );
 
-  const handleClaimAll = async () => {
-    setClaimingAll(true);
-    try {
-      const results = await api.claimAllAccountsRewards();
-      const summary = summarizeClaimToast(results);
-      pushToast(summary.message, summary.kind);
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setClaimingAll(false);
-    }
-  };
+  const openReauth = useCallback((acc: AccountSummary | null) => {
+    setReauthTarget(acc);
+    setAddAccountOpen(true);
+  }, []);
 
-  const handleApplyDiscoveredTasks = async (taskIds: string[]) => {
-    try {
-      if (discoverModal.targetAccountId) {
-        const acc = accounts.find((a) => a.id === discoverModal.targetAccountId);
-        if (acc && !acc.useGlobalConfig) {
-          await api.updateAccount({ id: acc.id, taskIds });
-          await api.refreshAccountTasks(acc.id).catch(() => {});
-          pushToast(`已应用 ${taskIds.length} 个任务到「${acc.label}」`);
-          return;
+  const accountActions = useMemo<AccountActions>(
+    () => ({
+      start: (id) => void runBusy(`toggle:${id}`, () => api.startAccount(id)),
+      stop: (id) => void runBusy(`toggle:${id}`, () => api.stopAccount(id)),
+      refresh: (id) =>
+        void runBusy(`refresh:${id}`, async () => {
+          await api.refreshAccountTasks(id);
+          pushToast("任务进度已刷新");
+        }),
+      verify: (id) =>
+        void runBusy(`verify:${id}`, async () => {
+          const a = await api.verifyAccount(id);
+          const ok = a.authStatus === "valid";
+          pushToast(ok ? "登录状态有效" : "登录已失效，请重新扫码", ok ? "info" : "error");
+        }),
+      claim: (id, taskIds) => {
+        if (busyRef.current.has(`claim:${id}`)) return;
+        const ids = taskIds ?? [];
+        if (ids.length > 0) {
+          setClaimingIds((prev) => {
+            const next = new Set(prev);
+            ids.forEach((t) => next.add(t));
+            return next;
+          });
         }
-      }
-      const nextCfg = await api.updateGlobalConfig({
-        ...config,
-        sharedTaskIds: taskIds,
-      });
-      setConfig(nextCfg);
-      await api.refreshAllTasks().catch(() => {});
-      pushToast(`已应用 ${taskIds.length} 个任务并同步进度`);
-    } catch (err) {
-      pushToast(String(err), "error");
-    }
-  };
+        void runBusy(`claim:${id}`, async () => {
+          try {
+            const results = await api.claimAccountRewards(id, taskIds ?? null);
+            const s = summarizeClaimToast(results);
+            pushToast(s.message, s.kind);
+          } finally {
+            if (ids.length > 0) {
+              setClaimingIds((prev) => {
+                const next = new Set(prev);
+                ids.forEach((t) => next.delete(t));
+                return next;
+              });
+            }
+          }
+        });
+      },
+      reauth: (acc) => openReauth(acc),
+      select: (id) => setActiveTab({ kind: "account", accountId: id }),
+    }),
+    [runBusy, pushToast, openReauth]
+  );
 
-  const openDiscoverForGlobal = () => {
+  const toggleAccountRun = useCallback(
+    (id: string, isRunning: boolean) =>
+      isRunning ? accountActions.stop(id) : accountActions.start(id),
+    [accountActions]
+  );
+
+  const openAddAccount = useCallback(() => openReauth(null), [openReauth]);
+
+  const handleStartAll = useCallback(
+    () =>
+      void runBusy("all:toggle", async () => {
+        const res = await api.startAllAccounts();
+        const errs = res.filter(([, e]) => e !== null);
+        if (errs.length === 0) pushToast(`已启动全部 ${res.length} 个账号`);
+        else
+          pushToast(
+            `${res.length - errs.length}/${res.length} 个账号已启动，失败：${errs[0][1]}`,
+            "error"
+          );
+      }),
+    [runBusy, pushToast]
+  );
+
+  const handleStopAll = useCallback(
+    () =>
+      void runBusy("all:toggle", async () => {
+        await api.stopAllAccounts();
+        pushToast("已停止全部账号");
+      }),
+    [runBusy, pushToast]
+  );
+
+  const handleRefreshAll = useCallback(
+    () =>
+      void runBusy("all:refresh", async () => {
+        const count = await api.refreshAllTasks();
+        pushToast(`已刷新 ${count} 个账号的任务进度`);
+      }),
+    [runBusy, pushToast]
+  );
+
+  const handleClaimAll = useCallback(
+    () =>
+      void runBusy("all:claim", async () => {
+        const s = summarizeClaimToast(await api.claimAllAccountsRewards());
+        pushToast(s.message, s.kind);
+      }),
+    [runBusy, pushToast]
+  );
+
+  const handleApplyDiscoveredTasks = useCallback(
+    async (taskIds: string[], targetAccountId: string | null) => {
+      try {
+        if (targetAccountId) {
+          const acc = accountsRef.current.find((a) => a.id === targetAccountId);
+          if (acc && !acc.useGlobalConfig) {
+            await api.updateAccount({ id: acc.id, taskIds });
+            await api.refreshAccountTasks(acc.id).catch(() => {});
+            pushToast(`已应用 ${taskIds.length} 个任务到「${acc.label}」`);
+            return;
+          }
+        }
+        const nextCfg = await api.updateGlobalConfig({
+          ...configRef.current,
+          sharedTaskIds: taskIds,
+        });
+        setConfig(nextCfg);
+        await api.refreshAllTasks().catch(() => {});
+        pushToast(`已应用 ${taskIds.length} 个任务并同步进度`);
+      } catch (err) {
+        pushToast(String(err), "error");
+      }
+    },
+    [accountsRef, configRef, setConfig, pushToast]
+  );
+
+  const openDiscoverForGlobal = useCallback(() => {
     setDiscoverModal({
       open: true,
       targetAccountId: null,
-      defaultRoomId: config.sharedRoomIds[0] ?? 23612045,
+      defaultRoomId: configRef.current.sharedRoomIds[0] ?? FALLBACK_ROOM_ID,
       description: "主页共享任务列表",
     });
-  };
+  }, [configRef]);
 
-  const openDiscoverForAccount = (acc: AccountSummary) => {
-    const rid = acc.useGlobalConfig
-      ? config.sharedRoomIds[0] ?? 23612045
-      : acc.roomIds[0] ?? 23612045;
-    setDiscoverModal({
-      open: true,
-      targetAccountId: acc.useGlobalConfig ? null : acc.id,
-      defaultRoomId: rid,
-      description: acc.useGlobalConfig
-        ? "主页共享任务列表"
-        : `账号「${acc.label}」独立任务列表`,
-    });
-  };
+  const openDiscoverForAccount = useCallback(
+    (acc: AccountSummary) => {
+      const shared = configRef.current.sharedRoomIds[0] ?? FALLBACK_ROOM_ID;
+      setDiscoverModal({
+        open: true,
+        targetAccountId: acc.useGlobalConfig ? null : acc.id,
+        defaultRoomId: acc.useGlobalConfig ? shared : acc.roomIds[0] ?? shared,
+        description: acc.useGlobalConfig
+          ? "主页共享任务列表"
+          : `账号「${acc.label}」独立任务列表`,
+      });
+    },
+    [configRef]
+  );
 
-  const handleManualCheckUpdate = async () => {
+  const handleManualCheckUpdate = useCallback(async () => {
     setCheckingUpdate(true);
     try {
       const res = await api.checkForUpdates();
@@ -459,19 +370,48 @@ export default function App() {
     } finally {
       setCheckingUpdate(false);
     }
-  };
+  }, [pushToast]);
 
-  const handleIgnoreUpdateVersion = (ver: string) => {
+  const handleIgnoreUpdateVersion = useCallback((ver: string) => {
     setUpdateBannerDismissed(true);
     try {
-      localStorage.setItem("bdh_ignored_update_version", ver);
+      localStorage.setItem(IGNORED_UPDATE_KEY, ver);
     } catch {
       // ignore
     }
-  };
+  }, []);
+
+  const handleConfigSaved = useCallback(
+    (cfg: GlobalConfig) => setConfig(cfg),
+    [setConfig]
+  );
+
+  const handleRemoveAccount = useCallback(
+    async (acc: AccountSummary) => {
+      try {
+        await api.removeAccount(acc.id);
+        setActiveTab({ kind: "overview" });
+        pushToast(`已移除账号「${acc.label}」`);
+      } catch (err) {
+        pushToast(`移除失败: ${err}`, "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const handleClearLogs = useCallback(async () => {
+    try {
+      await api.clearLogs();
+      data.setLogs([]);
+    } catch (err) {
+      pushToast(`清空日志失败: ${err}`, "error");
+    }
+  }, [data, pushToast]);
+
+  const isBusy = (key: string) => busy.has(key);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-ink transition-colors">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-ink">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -479,163 +419,100 @@ export default function App() {
         runtimes={runtimes}
         errorLogCount={errorLogCount}
         hasUpdate={Boolean(updateInfo?.hasUpdate)}
+        appVersion={data.appVersion}
         theme={theme}
         onToggleTheme={handleToggleTheme}
-        onOpenAddAccount={() => {
-          setReauthTarget(null);
-          setAddAccountOpen(true);
-        }}
-        onToggleAccountRun={(id, isRunning) =>
-          isRunning ? handleStopAccount(id) : handleStartAccount(id)
-        }
+        onOpenAddAccount={openAddAccount}
+        onToggleAccountRun={toggleAccountRun}
       />
 
-      {/* Main Workspace */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <PowerCountdownBanner
-          countdown={powerCountdown}
-          onCancel={() => api.cancelPowerCountdown().catch(() => {})}
+          countdown={data.powerCountdown}
+          onCancel={() =>
+            api
+              .cancelPowerCountdown()
+              .catch((err) => pushToast(`取消失败: ${err}`, "error"))
+          }
         />
 
         {updateInfo?.hasUpdate && !updateBannerDismissed && (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-pink-400/30 bg-gradient-to-r from-pink-500/12 via-sky-500/10 to-pink-500/12 px-6 py-2.5 text-sm">
-            <div className="flex items-center gap-2 text-ink">
-              <Sparkles className="h-4 w-4 shrink-0 text-pink-500" />
-              <span>
-                发现新版本{" "}
-                <strong className="font-mono text-pink-600 dark:text-pink-300">
-                  v{updateInfo.latestVersion}
-                </strong>
-                <span className="ml-1.5 text-xs text-muted">
-                  （当前 v{updateInfo.currentVersion}）
-                </span>
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setUpdateModalOpen(true)}
-                className="surface-card rounded-lg px-3 py-1 text-xs font-semibold text-sub hover:text-ink cursor-pointer"
-              >
-                查看更新日志
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  api
-                    .openExternalUrl(
-                      updateInfo.downloadUrl || updateInfo.releaseUrl
-                    )
-                    .catch(() => {})
-                }
-                className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-[#fb7299] to-[#00aeec] px-3 py-1 text-xs font-semibold text-white hover:brightness-105 cursor-pointer"
-              >
-                <Download className="h-3.5 w-3.5" />
-                下载新版
-              </button>
-              <button
-                type="button"
-                onClick={() => setUpdateBannerDismissed(true)}
-                className="rounded-lg p-1 text-muted hover:bg-slate-500/10 hover:text-ink cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
+          <UpdateBanner
+            update={updateInfo}
+            onOpenDetails={() => setUpdateModalOpen(true)}
+            onDismiss={() => setUpdateBannerDismissed(true)}
+          />
         )}
 
-        <main className="flex-1 overflow-y-auto px-7 py-6">
-          {activeTab.kind === "overview" && (
-            <OverviewDashboard
-              config={config}
-              accounts={accounts}
-              runtimes={runtimes}
-              refreshingAll={refreshingAll}
-              claimingAll={claimingAll}
-              togglingAll={togglingAll}
-              refreshingAccounts={refreshingAccounts}
-              claimingAccounts={claimingAccounts}
-              togglingAccounts={togglingAccounts}
-              onConfigSaved={setConfig}
-              onStartAll={handleStartAll}
-              onStopAll={handleStopAll}
-              onRefreshAll={handleRefreshAll}
-              onClaimAll={handleClaimAll}
-              onOpenAddAccount={() => {
-                setReauthTarget(null);
-                setAddAccountOpen(true);
-              }}
-              onOpenDiscoverGlobal={openDiscoverForGlobal}
-              onSelectAccount={(accountId) =>
-                setActiveTab({ kind: "account", accountId })
-              }
-              onStartAccount={handleStartAccount}
-              onStopAccount={handleStopAccount}
-              onRefreshAccount={handleRefreshOne}
-              onClaimAccount={(id) => handleClaimAccount(id)}
-              onReauthAccount={(acc) => {
-                setReauthTarget(acc);
-                setAddAccountOpen(true);
-              }}
-              onNotify={pushToast}
-            />
-          )}
+        <main className="flex-1 overflow-y-auto">
+          <div
+            className={`mx-auto w-full max-w-[1480px] px-4 py-5 sm:px-6 ${
+              activeTab.kind === "logs" ? "h-full" : ""
+            }`}
+          >
+            {activeTab.kind === "overview" && (
+              <OverviewDashboard
+                booted={data.booted}
+                config={config}
+                configRef={configRef}
+                accounts={accounts}
+                runtimes={runtimes}
+                busy={busy}
+                actions={accountActions}
+                onConfigSaved={handleConfigSaved}
+                onStartAll={handleStartAll}
+                onStopAll={handleStopAll}
+                onRefreshAll={handleRefreshAll}
+                onClaimAll={handleClaimAll}
+                onOpenAddAccount={openAddAccount}
+                onOpenDiscoverGlobal={openDiscoverForGlobal}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeTab.kind === "account" && selectedAccount && (
-            <AccountDetailView
-              account={selectedAccount}
-              runtime={getRuntimeOrIdle(runtimes, selectedAccount.id)}
-              globalConfig={config}
-              claimingIds={claimingIds}
-              isRefreshing={refreshingAccounts.has(selectedAccount.id)}
-              isClaiming={claimingAccounts.has(selectedAccount.id)}
-              isVerifying={verifyingAccounts.has(selectedAccount.id)}
-              isToggling={togglingAccounts.has(selectedAccount.id)}
-              onStart={() => handleStartAccount(selectedAccount.id)}
-              onStop={() => handleStopAccount(selectedAccount.id)}
-              onRefreshTasks={() => handleRefreshOne(selectedAccount.id)}
-              onClaimTasks={(ids) => handleClaimAccount(selectedAccount.id, ids)}
-              onVerify={() => handleVerifyOne(selectedAccount.id)}
-              onReauth={() => {
-                setReauthTarget(selectedAccount);
-                setAddAccountOpen(true);
-              }}
-              onRemove={async () => {
-                await api.removeAccount(selectedAccount.id);
-                setActiveTab({ kind: "overview" });
-                pushToast(`已移除账号「${selectedAccount.label}」`);
-              }}
-              onOpenDiscover={() => openDiscoverForAccount(selectedAccount)}
-              onNotify={pushToast}
-            />
-          )}
+            {activeTab.kind === "account" && selectedAccount && (
+              <AccountDetailView
+                key={selectedAccount.id}
+                account={selectedAccount}
+                runtime={getRuntimeOrIdle(runtimes, selectedAccount.id)}
+                globalConfig={config}
+                claimingIds={claimingIds}
+                isRefreshing={isBusy(`refresh:${selectedAccount.id}`)}
+                isClaiming={isBusy(`claim:${selectedAccount.id}`)}
+                isVerifying={isBusy(`verify:${selectedAccount.id}`)}
+                isToggling={isBusy(`toggle:${selectedAccount.id}`)}
+                actions={accountActions}
+                onRemove={() => handleRemoveAccount(selectedAccount)}
+                onOpenDiscover={() => openDiscoverForAccount(selectedAccount)}
+                onBack={() => setActiveTab({ kind: "overview" })}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeTab.kind === "logs" && (
-            <LogsView
-              logs={logs}
-              accounts={accounts}
-              onClear={async () => {
-                await api.clearLogs();
-                setLogs([]);
-              }}
-              onNotify={(m) => pushToast(m)}
-            />
-          )}
+            {activeTab.kind === "logs" && (
+              <LogsView
+                logs={logs}
+                accounts={accounts}
+                onClear={handleClearLogs}
+                onNotify={pushToast}
+              />
+            )}
 
-          {activeTab.kind === "settings" && (
-            <SettingsView
-              appVersion={appVersion}
-              config={config}
-              checkingUpdate={checkingUpdate}
-              onCheckUpdate={handleManualCheckUpdate}
-              onConfigSaved={setConfig}
-              onNotify={pushToast}
-            />
-          )}
+            {activeTab.kind === "settings" && (
+              <SettingsView
+                appVersion={data.appVersion}
+                config={config}
+                configRef={configRef}
+                checkingUpdate={checkingUpdate}
+                onCheckUpdate={handleManualCheckUpdate}
+                onConfigSaved={handleConfigSaved}
+                onNotify={pushToast}
+              />
+            )}
+          </div>
         </main>
       </div>
 
-      {/* Update Details Modal */}
       <UpdateModal
         open={updateModalOpen}
         update={updateInfo}
@@ -643,7 +520,6 @@ export default function App() {
         onIgnoreVersion={handleIgnoreUpdateVersion}
       />
 
-      {/* Add / Reauth Account Modal */}
       <AddAccountModal
         open={addAccountOpen}
         targetAccountId={reauthTarget?.id ?? null}
@@ -651,40 +527,22 @@ export default function App() {
         onClose={() => setAddAccountOpen(false)}
         onSuccess={(acc) => {
           pushToast(`账号「${acc.label}」已保存`);
-          setActiveTab({ kind: "overview" });
+          if (!reauthTarget) setActiveTab({ kind: "overview" });
         }}
       />
 
-      {/* Task Discovery Modal */}
       <TaskDiscoveryModal
         open={discoverModal.open}
         defaultRoomId={discoverModal.defaultRoomId}
-        previewAccountId={selectedAccount?.id ?? accounts[0]?.id ?? null}
+        previewAccountId={
+          discoverModal.targetAccountId ?? selectedAccount?.id ?? accounts[0]?.id ?? null
+        }
         targetDescription={discoverModal.description}
         onClose={() => setDiscoverModal((p) => ({ ...p, open: false }))}
-        onApply={handleApplyDiscoveredTasks}
+        onApply={(ids) => handleApplyDiscoveredTasks(ids, discoverModal.targetAccountId)}
       />
 
-      {/* Non-blocking Toasts */}
-      <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex flex-col gap-2">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            className={`surface-card pointer-events-auto flex items-center gap-2.5 rounded-xl px-4 py-3 text-sm font-medium shadow-xl ${
-              t.kind === "error"
-                ? "border-rose-500/50 text-rose-600 dark:text-rose-300"
-                : "text-ink"
-            }`}
-          >
-            {t.kind === "error" ? (
-              <XCircle className="h-4 w-4 shrink-0 text-rose-500" />
-            ) : (
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
-            )}
-            <span>{t.message}</span>
-          </div>
-        ))}
-      </div>
+      <Toaster toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

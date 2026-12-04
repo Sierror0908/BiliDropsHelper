@@ -9,6 +9,12 @@ pub struct MultiPlatformNotifier {
     http: Client,
 }
 
+impl Default for MultiPlatformNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MultiPlatformNotifier {
     pub fn new() -> Self {
         let http = Client::builder()
@@ -107,7 +113,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
 
         check_response(resp).await
     }
@@ -128,7 +134,7 @@ impl MultiPlatformNotifier {
             .form(&[("title", title), ("desp", body)])
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -164,7 +170,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -233,7 +239,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -254,7 +260,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -282,7 +288,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -303,7 +309,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -333,7 +339,7 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
 
@@ -348,9 +354,16 @@ impl MultiPlatformNotifier {
             }))
             .send()
             .await
-            .map_err(|e| sanitize_text(&e.to_string()))?;
+            .map_err(net_err)?;
         check_response(resp).await
     }
+}
+
+/// Network errors from reqwest embed the full request URL, and several channels carry their
+/// secret in the URL path (Telegram bot token, Discord webhook token, Bark key) where the
+/// key=value redaction cannot see it, so the URL is stripped before the message surfaces.
+fn net_err(e: reqwest::Error) -> String {
+    sanitize_text(&e.without_url().to_string())
 }
 
 fn format_content(title: &str, body: &str) -> String {

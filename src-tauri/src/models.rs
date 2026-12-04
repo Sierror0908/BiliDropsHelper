@@ -1,5 +1,15 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+
+/// Distinguishes a missing field (`None`, leave unchanged) from an explicit JSON `null`
+/// (`Some(None)`, reset) for `Option<Option<T>>` payload fields.
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 pub const MAX_THREAD_COUNT: u32 = 128;
 pub const MAX_ROOM_COUNT: usize = 16;
@@ -9,9 +19,10 @@ pub const DEFAULT_RECONNECT_DELAY_SECS: u64 = 8;
 pub const DEFAULT_TASK_QUERY_INTERVAL_SECS: u64 = 5;
 pub const DEFAULT_STAGGER_MS: u64 = 400;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthStatus {
+    #[default]
     Unknown,
     Valid,
     Expired,
@@ -29,23 +40,20 @@ pub enum MinerStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PowerAction {
+    #[default]
     None,
     StopMining,
     Shutdown,
     Sleep,
 }
 
-impl Default for PowerAction {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
+/// Missing fields fall back to defaults so older/newer `state.json` files never fail to load
+/// (a parse failure would quarantine the file and reset every account).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct GlobalConfig {
     pub shared_room_ids: Vec<u64>,
     pub shared_task_ids: Vec<String>,
@@ -132,6 +140,8 @@ pub struct AccountUpdatePayload {
     pub room_ids: Option<Vec<u64>>,
     pub task_ids: Option<Vec<String>>,
     pub thread_count: Option<u32>,
+    /// Absent = unchanged, `null` = follow global setting, `true`/`false` = override.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub auto_claim_override: Option<Option<bool>>,
 }
 
@@ -380,4 +390,31 @@ pub struct AppBootstrapState {
     pub runtimes: HashMap<String, AccountRuntimeSnapshot>,
     pub logs: Vec<LogEntry>,
     pub power_countdown: Option<PowerCountdownState>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_claim_override_distinguishes_missing_null_and_value() {
+        let missing: AccountUpdatePayload = serde_json::from_str(r#"{"id":"a"}"#).unwrap();
+        assert_eq!(missing.auto_claim_override, None);
+        let null: AccountUpdatePayload =
+            serde_json::from_str(r#"{"id":"a","autoClaimOverride":null}"#).unwrap();
+        assert_eq!(null.auto_claim_override, Some(None));
+        let on: AccountUpdatePayload =
+            serde_json::from_str(r#"{"id":"a","autoClaimOverride":true}"#).unwrap();
+        assert_eq!(on.auto_claim_override, Some(Some(true)));
+    }
+
+    #[test]
+    fn global_config_tolerates_missing_fields() {
+        let cfg: GlobalConfig =
+            serde_json::from_str(r#"{"sharedRoomIds":[1017],"theme":"dark"}"#).unwrap();
+        assert_eq!(cfg.shared_room_ids, vec![1017]);
+        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.default_thread_count, DEFAULT_THREAD_COUNT);
+        assert!(cfg.minimize_to_tray);
+    }
 }
