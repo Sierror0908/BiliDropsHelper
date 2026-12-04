@@ -54,6 +54,7 @@ export const config: Any = {
   theme: "system",
   developerMode: false,
   verboseLogs: false,
+  autoCheckUpdates: true,
 };
 
 function account(
@@ -321,7 +322,7 @@ export const runtimes: Record<string, Any> = {
 // ---- logs ------------------------------------------------------------------
 
 const LOG_TEMPLATES: Array<[string, string | null, string]> = [
-  ["info", null, "BiliDropsHelper v1.1.0 启动完成"],
+  ["info", null, "BiliDropsHelper v1.2.0 启动完成"],
   ["info", null, "已加载 3 个账号，共享直播间 1 个，共享任务 8 个"],
   ["info", "acc_main_01", "Cookie 校验通过：星海拾光 (UID 352718964)"],
   ["info", "acc_alt_02", "Cookie 校验通过：夜雨听风_ (UID 1849203317)"],
@@ -379,4 +380,4 @@ export const logs: Any[] = LOG_TEMPLATES.map(([level, accountId, message], i) =>
   message,
 }));
 
-export const appVersion = "1.1.0";
+export const appVersion = "1.2.0";

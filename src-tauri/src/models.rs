@@ -73,6 +73,12 @@ pub struct GlobalConfig {
     pub developer_mode: bool,
     #[serde(default)]
     pub verbose_logs: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for GlobalConfig {
@@ -94,6 +100,7 @@ impl Default for GlobalConfig {
             theme: "light".to_string(),
             developer_mode: false,
             verbose_logs: false,
+            auto_check_updates: true,
         }
     }
 }

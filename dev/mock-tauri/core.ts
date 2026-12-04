@@ -254,18 +254,41 @@ const handlers: Record<string, (args: Any) => Any> = {
   clear_claimed_cache: () => undefined,
   get_vault_path: () =>
     "C:\\Users\\mock\\AppData\\Roaming\\com.bilidrops.helper\\vault.dat",
-  check_for_updates: () => ({
-    currentVersion: data.appVersion,
-    latestVersion: data.appVersion,
-    hasUpdate: false,
-    releaseName: `v${data.appVersion}`,
-    releaseNotes: "",
-    releaseUrl: "https://github.com/mock/BiliDropsHelper/releases/latest",
-    downloadUrl: null,
-    assetName: null,
-    assetSizeBytes: null,
-    publishedAt: null,
-  }),
+  check_for_updates: () => {
+    const mockUpdate = new URLSearchParams(window.location.search).get("update");
+    if (mockUpdate === "1" || mockUpdate === "modal") {
+      return {
+        currentVersion: "1.1.1",
+        latestVersion: "1.2.0",
+        hasUpdate: true,
+        releaseName: "BiliDropsHelper v1.2.0",
+        releaseNotes:
+          "### 性能优化\n- 托盘隐藏时暂停高频 IPC 推送，后台静默零打扰\n- 心跳热路径无锁读配置、Cookie Header 缓存与异步落盘\n- 头像旁路缓存大幅瘦身 state.json；多账号 4 并发校验/刷新\n- 前端细粒度分片订阅 + 日志虚拟滚动\n\n### 界面重构\n- 全新 Calm Workbench 极简工作台（中性炭黑暗色 + 60-30-10 单色克制）\n- 48px 顶部活动栏 + 全宽分段里程碑账号行 + 右侧参数抽屉 + Ctrl+K 命令面板\n- 精简版 5 步聚光灯引导（每步一句话，直击重点）",
+        releaseUrl: "https://github.com/Sierror0908/BiliDropsHelper/releases/tag/v1.2.0",
+        downloadUrl:
+          "https://github.com/Sierror0908/BiliDropsHelper/releases/download/v1.2.0/BiliDropsHelper-v1.2.0-win-x64.exe",
+        domesticDownloadUrl: "https://wwbbj.lanzout.com/b0j1yeojc",
+        domesticDownloadPassword: "1234",
+        assetName: "BiliDropsHelper-v1.2.0-win-x64.exe",
+        assetSizeBytes: 14_800_000,
+        publishedAt: "2026-12-04T14:00:00Z",
+      };
+    }
+    return {
+      currentVersion: data.appVersion,
+      latestVersion: data.appVersion,
+      hasUpdate: false,
+      releaseName: `v${data.appVersion}`,
+      releaseNotes: "",
+      releaseUrl: "https://github.com/Sierror0908/BiliDropsHelper/releases/latest",
+      downloadUrl: null,
+      domesticDownloadUrl: "https://wwbbj.lanzout.com/b0j1yeojc",
+      domesticDownloadPassword: "1234",
+      assetName: null,
+      assetSizeBytes: null,
+      publishedAt: null,
+    };
+  },
 };
 
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {

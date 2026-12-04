@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{Mutex, RwLock};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -36,6 +36,8 @@ const ROOM_META_REFRESH_SECS: u64 = 300;
 const STOP_JOIN_TIMEOUT_SECS: u64 = 5;
 const AUTO_CLAIM_BASE_BACKOFF_SECS: u64 = 120;
 const AUTO_CLAIM_MAX_BACKOFF_SECS: u64 = 1800;
+/// Maximum concurrent account verify / task refresh requests.
+const ACCOUNT_BATCH_CONCURRENCY: usize = 4;
 
 /// Delay before re-attempting an auto-claim that already failed `attempts` times:
 /// 2 min, 4 min, 8 min … capped at 30 min.
@@ -59,9 +61,35 @@ struct PowerCountdownHandle {
     state: PowerCountdownState,
 }
 
+/// Aborts every spawned child task if the parent account loop returns OR is aborted on stop
+/// timeout (dropping a plain `Vec<JoinHandle>` detaches tasks in Tokio instead of aborting them).
+struct ChildTasksGuard(Vec<JoinHandle<()>>);
+
+impl ChildTasksGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, handle: JoinHandle<()>) {
+        self.0.push(handle);
+    }
+
+    fn abort_all(&mut self) {
+        for task in self.0.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ChildTasksGuard {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 pub struct AppManager {
     app: AppHandle,
-    vault: Vault,
+    vault: Arc<Vault>,
     state: RwLock<PersistedState>,
     runtimes: RwLock<HashMap<String, AccountRuntimeSnapshot>>,
     running: Mutex<HashMap<String, RunningAccountHandle>>,
@@ -77,12 +105,19 @@ pub struct AppManager {
     persist_lock: Mutex<()>,
     /// True only while a `shutdown /s` issued by this app may still be pending.
     os_shutdown_pending: AtomicBool,
+    /// Mirrors `config.verbose_logs` for lock-free reads on the heartbeat hot path.
+    verbose_logs: AtomicBool,
+    /// False while hidden in system tray; suspends high-frequency IPC emits until restored.
+    ui_visible: AtomicBool,
+    /// Tracks whether new log lines arrived while the window was hidden in tray.
+    logs_dirty_while_hidden: AtomicBool,
 }
 
 impl AppManager {
     pub fn new(app: AppHandle) -> Result<Arc<Self>, String> {
-        let vault = Vault::default_location()?;
+        let vault = Arc::new(Vault::default_location()?);
         let (persisted, warn) = vault.load();
+        let verbose_logs = persisted.config.verbose_logs;
         let mut runtimes = HashMap::new();
         for acc in &persisted.accounts {
             runtimes.insert(acc.id.clone(), AccountRuntimeSnapshot::idle(acc.id.clone()));
@@ -105,6 +140,9 @@ impl AppManager {
             dirty_runtimes: StdMutex::new(HashSet::new()),
             persist_lock: Mutex::new(()),
             os_shutdown_pending: AtomicBool::new(false),
+            verbose_logs: AtomicBool::new(verbose_logs),
+            ui_visible: AtomicBool::new(true),
+            logs_dirty_while_hidden: AtomicBool::new(false),
         });
 
         // Coalesced runtime-updated emitter (heartbeats would otherwise emit a full snapshot
@@ -153,7 +191,35 @@ impl AppManager {
             }
             logs.push_back(entry.clone());
         }
-        let _ = self.app.emit("log-entry", &entry);
+        if self.ui_visible.load(Ordering::Relaxed) {
+            let _ = self.app.emit("log-entry", &entry);
+        } else {
+            self.logs_dirty_while_hidden.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_ui_visible(&self, visible: bool) {
+        self.ui_visible.store(visible, Ordering::SeqCst);
+    }
+
+    /// Restores live IPC streaming after the main window returns from the system tray and
+    /// pushes any snapshots/logs accumulated while hidden.
+    pub async fn on_window_shown(&self) {
+        let was_visible = self.ui_visible.swap(true, Ordering::SeqCst);
+        if was_visible {
+            return;
+        }
+        self.dirty_set().clear();
+        {
+            let rts = self.runtimes.read().await;
+            for snap in rts.values() {
+                let _ = self.app.emit("runtime-updated", snap);
+            }
+        }
+        if self.logs_dirty_while_hidden.swap(false, Ordering::SeqCst) {
+            let logs: Vec<LogEntry> = self.logs.read().await.iter().cloned().collect();
+            let _ = self.app.emit("logs-replaced", &logs);
+        }
     }
 
     async fn emit_accounts(&self) {
@@ -170,8 +236,13 @@ impl AppManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Emits the account's runtime snapshot immediately (status transitions, task refreshes).
+    /// Emits the account's runtime snapshot immediately (status transitions, task refreshes),
+    /// or defers while minimized to tray.
     async fn emit_runtime(&self, account_id: &str) {
+        if !self.ui_visible.load(Ordering::Relaxed) {
+            self.mark_runtime_dirty(account_id);
+            return;
+        }
         self.dirty_set().remove(account_id);
         if let Some(s) = self.runtimes.read().await.get(account_id) {
             let _ = self.app.emit("runtime-updated", s);
@@ -184,6 +255,9 @@ impl AppManager {
     }
 
     async fn flush_dirty_runtimes(&self) {
+        if !self.ui_visible.load(Ordering::Relaxed) {
+            return;
+        }
         let ids: Vec<String> = self.dirty_set().drain().collect();
         if ids.is_empty() {
             return;
@@ -197,10 +271,14 @@ impl AppManager {
     }
 
     async fn persist_state(&self) -> Result<(), String> {
-        // Snapshot + write under one lock so an older snapshot can never land after a newer one.
+        // Snapshot + blocking disk write under one lock so an older snapshot can never land
+        // after a newer one, without stalling Tokio async worker threads.
         let _guard = self.persist_lock.lock().await;
         let snapshot = self.state.read().await.clone();
-        self.vault.save(&snapshot)
+        let vault = Arc::clone(&self.vault);
+        tokio::task::spawn_blocking(move || vault.save(&snapshot))
+            .await
+            .map_err(|e| format!("配置保存线程异常: {e}"))?
     }
 
     pub async fn minimize_to_tray(&self) -> bool {
@@ -208,6 +286,8 @@ impl AppManager {
     }
 
     pub async fn bootstrap(&self) -> AppBootstrapState {
+        self.ui_visible.store(true, Ordering::SeqCst);
+        self.logs_dirty_while_hidden.store(false, Ordering::SeqCst);
         let st = self.state.read().await;
         let runtimes = self.runtimes.read().await.clone();
         let logs: Vec<LogEntry> = self.logs.read().await.iter().cloned().collect();
@@ -248,6 +328,8 @@ impl AppManager {
             let mut st = self.state.write().await;
             st.config = config.clone();
         }
+        self.verbose_logs
+            .store(config.verbose_logs, Ordering::Relaxed);
         self.persist_state().await?;
         let _ = self.app.emit("config-updated", &config);
         Ok(config)
@@ -548,7 +630,7 @@ impl AppManager {
         Ok(summary)
     }
 
-    pub async fn verify_all_accounts(&self) -> Vec<AccountSummary> {
+    pub async fn verify_all_accounts(self: &Arc<Self>) -> Vec<AccountSummary> {
         let ids: Vec<String> = self
             .state
             .read()
@@ -557,13 +639,27 @@ impl AppManager {
             .iter()
             .map(|a| a.id.clone())
             .collect();
-        let mut out = Vec::new();
-        for id in ids {
-            if let Ok(sum) = self.verify_account(&id).await {
-                out.push(sum);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let sem = Arc::new(Semaphore::new(ACCOUNT_BATCH_CONCURRENCY));
+        let mut set = JoinSet::new();
+        for (idx, id) in ids.into_iter().enumerate() {
+            let mgr = Arc::clone(self);
+            let permit = Arc::clone(&sem);
+            set.spawn(async move {
+                let _guard = permit.acquire_owned().await.ok();
+                (idx, mgr.verify_account(&id).await.ok())
+            });
+        }
+        let mut results: Vec<(usize, AccountSummary)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((idx, Some(sum))) = joined {
+                results.push((idx, sum));
             }
         }
-        out
+        results.sort_by_key(|(idx, _)| *idx);
+        results.into_iter().map(|(_, s)| s).collect()
     }
 
     /// Imports legacy `Bilibili Drops Miner` `config.json` seamlessly!
@@ -834,6 +930,19 @@ impl AppManager {
     pub async fn refresh_account_tasks(&self, account_id: &str) -> Result<Vec<TaskProgress>, String> {
         let (cookie, task_ids, label) = self.resolve_account_query_params(account_id).await?;
         if task_ids.is_empty() {
+            let mut cleared = false;
+            {
+                let mut rts = self.runtimes.write().await;
+                if let Some(rt) = rts.get_mut(account_id) {
+                    if !rt.tasks.is_empty() {
+                        rt.tasks.clear();
+                        cleared = true;
+                    }
+                }
+            }
+            if cleared {
+                self.emit_runtime(account_id).await;
+            }
             return Ok(Vec::new());
         }
         let client = BilibiliClient::new(&cookie)?;
@@ -963,7 +1072,7 @@ impl AppManager {
             .await
             .accounts
             .iter()
-            .filter(|a| a.enabled && a.has_cookie())
+            .filter(|a| a.enabled && a.has_cookie() && a.auth_status != AuthStatus::Expired)
             .map(|a| a.id.clone())
             .collect();
         let mut all = Vec::new();
@@ -1160,8 +1269,8 @@ impl AppManager {
         }
     }
 
-    /// Marks a stopped account idle, unless it was already restarted in the meantime.
-    async fn finalize_stopped(&self, account_id: &str) {
+    /// Marks a stopped account with `final_status`, unless it was already restarted in the meantime.
+    async fn finalize_stopped_with(&self, account_id: &str, final_status: MinerStatus) {
         {
             let running = self.running.lock().await;
             if running.contains_key(account_id) {
@@ -1169,7 +1278,7 @@ impl AppManager {
             }
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(account_id) {
-                rt.status = MinerStatus::Idle;
+                rt.status = final_status;
                 rt.active_sessions = 0;
                 for r in &mut rt.rooms {
                     r.active_sessions = 0;
@@ -1177,6 +1286,10 @@ impl AppManager {
             }
         }
         self.emit_runtime(account_id).await;
+    }
+
+    async fn finalize_stopped(&self, account_id: &str) {
+        self.finalize_stopped_with(account_id, MinerStatus::Idle).await;
     }
 
     /// Called by an account loop when it ends: deregisters run `run_id` and resets its runtime
@@ -1228,6 +1341,10 @@ impl AppManager {
     /// Cancels every running account at once and waits for them concurrently (bounded by a
     /// single shared deadline) instead of up to 5 s per account in sequence.
     pub async fn stop_all_accounts(&self) {
+        self.stop_all_accounts_with_status(MinerStatus::Idle).await;
+    }
+
+    async fn stop_all_accounts_with_status(&self, final_status: MinerStatus) {
         self.cancel_power_countdown().await;
         let handles: Vec<(String, RunningAccountHandle)> =
             self.running.lock().await.drain().collect();
@@ -1238,23 +1355,36 @@ impl AppManager {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(STOP_JOIN_TIMEOUT_SECS);
         for (id, h) in handles {
             Self::join_or_abort(h.join, deadline).await;
-            self.finalize_stopped(&id).await;
+            self.finalize_stopped_with(&id, final_status.clone()).await;
         }
     }
 
-    pub async fn refresh_all_tasks(&self) -> usize {
+    pub async fn refresh_all_tasks(self: &Arc<Self>) -> usize {
         let ids: Vec<String> = self
             .state
             .read()
             .await
             .accounts
             .iter()
-            .filter(|a| a.has_cookie())
+            .filter(|a| a.has_cookie() && a.auth_status != AuthStatus::Expired)
             .map(|a| a.id.clone())
             .collect();
-        let mut ok = 0;
+        if ids.is_empty() {
+            return 0;
+        }
+        let sem = Arc::new(Semaphore::new(ACCOUNT_BATCH_CONCURRENCY));
+        let mut set = JoinSet::new();
         for id in ids {
-            if self.refresh_account_tasks(&id).await.is_ok() {
+            let mgr = Arc::clone(self);
+            let permit = Arc::clone(&sem);
+            set.spawn(async move {
+                let _guard = permit.acquire_owned().await.ok();
+                mgr.refresh_account_tasks(&id).await.is_ok()
+            });
+        }
+        let mut ok = 0;
+        while let Some(joined) = set.join_next().await {
+            if matches!(joined, Ok(true)) {
                 ok += 1;
             }
         }
@@ -1391,7 +1521,7 @@ impl AppManager {
         self.emit_runtime(&account_id).await;
 
         // 3. Spawn lightweight Tokio heartbeat sessions with global stagger floor (#46/#47)
-        let mut child_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut child_tasks = ChildTasksGuard::new();
         let mut global_idx: u64 = 0;
 
         for &rid in &room_ids {
@@ -1477,9 +1607,7 @@ impl AppManager {
 
         // Cleanly cancel & abort all child Tokio tasks
         cancel.cancel();
-        for task in child_tasks {
-            task.abort();
-        }
+        child_tasks.abort_all();
 
         if self.finish_run(&account_id, run_id).await {
             self.log(
@@ -1549,7 +1677,7 @@ impl AppManager {
                     break;
                 }
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let verbose = self.state.read().await.config.verbose_logs;
+                let verbose = self.verbose_logs.load(Ordering::Relaxed);
 
                 match enter_res {
                     Ok(s) => {
@@ -1608,7 +1736,7 @@ impl AppManager {
                     break;
                 }
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let verbose = self.state.read().await.config.verbose_logs;
+                let verbose = self.verbose_logs.load(Ordering::Relaxed);
                 match hb_res {
                     Ok(()) => {
                         wait_secs = s.heartbeat_interval.max(5);
@@ -1638,6 +1766,10 @@ impl AppManager {
                             .await;
                         }
                         session = None;
+                        if counted_active {
+                            counted_active = false;
+                            self.adjust_active_sessions(&account_id, room_id, -1).await;
+                        }
                         wait_secs = reconnect_delay.max(5);
                     }
                 }
@@ -1686,7 +1818,11 @@ impl AppManager {
     }
 
     async fn record_heartbeat(&self, account_id: &str, room_id: u64, ok: bool, latency_ms: u64) {
-        let now = chrono::Local::now().format("%H:%M:%S").to_string();
+        let now = if ok && self.ui_visible.load(Ordering::Relaxed) {
+            Some(chrono::Local::now().format("%H:%M:%S").to_string())
+        } else {
+            None
+        };
         {
             let mut rts = self.runtimes.write().await;
             if let Some(rt) = rts.get_mut(account_id) {
@@ -1703,7 +1839,9 @@ impl AppManager {
                 if let Some(r) = rt.rooms.iter_mut().find(|r| r.room_id == room_id) {
                     if ok {
                         r.heartbeats_ok += 1;
-                        r.last_heartbeat_at = Some(now);
+                        if let Some(ts) = now {
+                            r.last_heartbeat_at = Some(ts);
+                        }
                     } else {
                         r.heartbeats_err += 1;
                     }
@@ -1811,6 +1949,9 @@ impl AppManager {
                     let Ok(info) = client.get_live_room_info(rid).await else {
                         continue;
                     };
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     let prev_status = room_infos.get(&rid).map(|i| i.live_status);
                     if prev_status.is_some_and(|s| s != info.live_status) {
                         let msg = if info.live_status == 1 {
@@ -1838,6 +1979,9 @@ impl AppManager {
                     continue;
                 };
                 if let Ok(wt) = client.get_live_watch_time(info.room_id, info.ruid).await {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     let mut rts = self.runtimes.write().await;
                     if let Some(rt) = rts.get_mut(&account_id) {
                         if let Some(r) = rt.rooms.iter_mut().find(|r| r.room_id == rid) {
@@ -2015,6 +2159,8 @@ impl AppManager {
                         rt.tasks = latest_progresses.clone();
                         rt.last_task_sync_at =
                             Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                    } else if task_ids.is_empty() && !rt.tasks.is_empty() {
+                        rt.tasks.clear();
                     }
                     rt.history.push(WatchHistoryPoint {
                         timestamp: now_ts,
@@ -2097,7 +2243,13 @@ impl AppManager {
         drop(rts);
         drop(st);
 
-        *self.power_triggered_this_run.lock().await = true;
+        {
+            let mut triggered = self.power_triggered_this_run.lock().await;
+            if *triggered {
+                return;
+            }
+            *triggered = true;
+        }
         self.trigger_power_countdown(power_action, delay_secs).await;
     }
 
@@ -2171,7 +2323,8 @@ impl AppManager {
 
             match action {
                 PowerAction::StopMining => {
-                    mgr.stop_all_accounts().await;
+                    mgr.stop_all_accounts_with_status(MinerStatus::Completed)
+                        .await;
                 }
                 PowerAction::Shutdown | PowerAction::Sleep => {
                     // std::process::Command blocks (Sleep blocks until the PC resumes), so keep

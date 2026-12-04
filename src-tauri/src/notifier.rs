@@ -32,12 +32,18 @@ impl MultiPlatformNotifier {
                 continue;
             }
             let res = self.send_one(trimmed, title, body).await;
-            results.push((sanitize_text(trimmed), res));
+            results.push((redact_notify_url(trimmed), res));
         }
         results
     }
 
     async fn send_one(&self, raw_url: &str, title: &str, body: &str) -> Result<(), String> {
+        // Telegram bot tokens contain a colon (`123456:ABC...`), which `url::Url::parse`
+        // rejects as an invalid port number when placed in the authority component.
+        if let Some((token, chat_id)) = parse_telegram_scheme(raw_url)? {
+            return self.notify_telegram_raw(&token, &chat_id, title, body).await;
+        }
+
         let parsed = Url::parse(raw_url).map_err(|e| format!("通知 URL 无效: {e}"))?;
         let scheme = parsed.scheme().to_lowercase();
 
@@ -48,7 +54,6 @@ impl MultiPlatformNotifier {
             "wxwork" => self.notify_wxwork(&parsed, title, body).await,
             "pushplus" => self.notify_pushplus(&parsed, title, body).await,
             "bark" | "barks" => self.notify_bark(&parsed, title, body).await,
-            "tgram" => self.notify_telegram(&parsed, title, body).await,
             "discord" => self.notify_discord_scheme(&parsed, title, body).await,
             "http" | "https" => {
                 let host = parsed.host_str().unwrap_or_default().to_lowercase();
@@ -292,14 +297,13 @@ impl MultiPlatformNotifier {
         check_response(resp).await
     }
 
-    async fn notify_telegram(&self, parsed: &Url, title: &str, body: &str) -> Result<(), String> {
-        let token = parsed
-            .host_str()
-            .ok_or_else(|| "Telegram URL 缺少 bot_token".to_string())?;
-        let chat_id = parsed.path().trim_matches('/');
-        if chat_id.is_empty() {
-            return Err("Telegram URL 缺少 chat_id".into());
-        }
+    async fn notify_telegram_raw(
+        &self,
+        token: &str,
+        chat_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<(), String> {
         let resp = self
             .http
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
@@ -393,4 +397,135 @@ async fn check_response(resp: reqwest::Response) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Parses `tgram://bot_token/chat_id` (or `tgram://bot<token>/chat_id`) without `url::Url`,
+/// since real Telegram bot tokens contain a `:` which `url::Url` rejects as an invalid port.
+pub(crate) fn parse_telegram_scheme(raw_url: &str) -> Result<Option<(String, String)>, String> {
+    let Some(rest) = raw_url
+        .strip_prefix("tgram://")
+        .or_else(|| {
+            if raw_url.len() >= 8 && raw_url[..8].eq_ignore_ascii_case("tgram://") {
+                Some(&raw_url[8..])
+            } else {
+                None
+            }
+        })
+    else {
+        return Ok(None);
+    };
+
+    let without_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut parts = without_query.split('/').filter(|s| !s.is_empty());
+    let raw_token = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Telegram URL 缺少 bot_token".to_string())?;
+    let chat_id = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Telegram URL 缺少 chat_id".to_string())?;
+
+    let decoded_token = urlencoding::decode(raw_token)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| raw_token.to_string());
+    let token = decoded_token
+        .strip_prefix("bot")
+        .filter(|s| s.contains(':'))
+        .unwrap_or(&decoded_token)
+        .to_string();
+    let decoded_chat = urlencoding::decode(chat_id)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| chat_id.to_string());
+
+    Ok(Some((token, decoded_chat)))
+}
+
+/// Masks path/host credentials in notification URLs returned to the UI or logs.
+pub(crate) fn redact_notify_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let lower = scheme.to_lowercase();
+        match lower.as_str() {
+            "tgram" | "schan" | "wecombot" | "pushplus" => {
+                return format!("{lower}://***");
+            }
+            "discord" | "wxwork" => {
+                let first = rest.split('/').next().unwrap_or("***");
+                return format!("{lower}://{first}/***");
+            }
+            "gotify" | "gotifys" | "bark" | "barks" => {
+                let host = rest.split('/').next().unwrap_or("***");
+                return format!("{lower}://{host}/***");
+            }
+            "http" | "https" => {
+                if let Ok(parsed) = Url::parse(trimmed) {
+                    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+                    if (host == "discord.com" || host == "discordapp.com")
+                        && parsed.path().starts_with("/api/webhooks/")
+                    {
+                        return format!("{lower}://{host}/api/webhooks/***");
+                    }
+                    if host == "sctapi.ftqq.com" {
+                        return format!("{lower}://{host}/***");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    sanitize_text(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_telegram_url_with_colon_token_and_negative_chat_id() {
+        let parsed = parse_telegram_scheme("tgram://123456789:AAH_abc-XYZ123/-1009876543210")
+            .unwrap()
+            .expect("matched tgram scheme");
+        assert_eq!(parsed.0, "123456789:AAH_abc-XYZ123");
+        assert_eq!(parsed.1, "-1009876543210");
+
+        let with_bot_prefix = parse_telegram_scheme("TGRAM://bot12345:SecretToken/99999?silent=1")
+            .unwrap()
+            .expect("matched uppercase TGRAM");
+        assert_eq!(with_bot_prefix.0, "12345:SecretToken");
+        assert_eq!(with_bot_prefix.1, "99999");
+
+        assert!(parse_telegram_scheme("tgram://12345:SecretToken").is_err());
+        assert!(parse_telegram_scheme("https://example.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn redacts_path_and_host_secrets_in_notify_urls() {
+        assert_eq!(
+            redact_notify_url("tgram://123456:SECRET_TOKEN/99999"),
+            "tgram://***"
+        );
+        assert_eq!(
+            redact_notify_url("schan://SCT999SecretKey"),
+            "schan://***"
+        );
+        assert_eq!(
+            redact_notify_url("discord://111222/super_secret_token"),
+            "discord://111222/***"
+        );
+        assert_eq!(
+            redact_notify_url("barks://api.day.app/MyDeviceKey"),
+            "barks://api.day.app/***"
+        );
+        assert_eq!(
+            redact_notify_url("https://discord.com/api/webhooks/111/secret_tok"),
+            "https://discord.com/api/webhooks/***"
+        );
+        assert_eq!(
+            redact_notify_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc123"),
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=***"
+        );
+    }
 }

@@ -30,8 +30,18 @@ export function useToasts() {
     (message, kind = "info") => {
       const id = ++seq.current;
       setToasts((prev) => {
-        // Collapse identical consecutive messages instead of stacking duplicates.
-        const filtered = prev.filter((t) => !(t.message === message && t.kind === kind));
+        // Collapse identical consecutive messages and clear superseded timers.
+        const filtered = prev.filter((t) => {
+          if (t.message === message && t.kind === kind) {
+            const oldTimer = timers.current.get(t.id);
+            if (oldTimer !== undefined) {
+              window.clearTimeout(oldTimer);
+              timers.current.delete(t.id);
+            }
+            return false;
+          }
+          return true;
+        });
         return [...filtered.slice(-(MAX_TOASTS - 1)), { id, message, kind }];
       });
       timers.current.set(

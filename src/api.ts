@@ -110,6 +110,8 @@ export const events = {
     listen<GlobalConfig>("config-updated", (e) => cb(e.payload)),
   onLogEntry: (cb: (entry: LogEntry) => void): Promise<UnlistenFn> =>
     listen<LogEntry>("log-entry", (e) => cb(e.payload)),
+  onLogsReplaced: (cb: (entries: LogEntry[]) => void): Promise<UnlistenFn> =>
+    listen<LogEntry[]>("logs-replaced", (e) => cb(e.payload)),
   onPowerCountdown: (cb: (state: PowerCountdownState) => void): Promise<UnlistenFn> =>
     listen<PowerCountdownState>("power-countdown", (e) => cb(e.payload)),
 };

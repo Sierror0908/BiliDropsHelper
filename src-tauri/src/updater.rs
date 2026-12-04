@@ -5,6 +5,8 @@ use std::time::Duration;
 
 pub const GITHUB_OWNER: &str = "Sierror0908";
 pub const GITHUB_REPO: &str = "BiliDropsHelper";
+pub const DOMESTIC_DOWNLOAD_URL: &str = "https://wwbbj.lanzout.com/b0j1yeojc";
+pub const DOMESTIC_DOWNLOAD_PASSWORD: &str = "1234";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +19,8 @@ pub struct UpdateCheckResult {
     pub release_notes: String,
     pub release_url: String,
     pub download_url: Option<String>,
+    pub domestic_download_url: String,
+    pub domestic_download_password: String,
     pub asset_name: Option<String>,
     pub asset_size_bytes: Option<u64>,
     pub published_at: Option<String>,
@@ -123,6 +127,8 @@ pub fn parse_github_release_payload(
         release_notes,
         release_url,
         download_url,
+        domestic_download_url: DOMESTIC_DOWNLOAD_URL.to_string(),
+        domestic_download_password: DOMESTIC_DOWNLOAD_PASSWORD.to_string(),
         asset_name,
         asset_size_bytes,
         published_at,
@@ -130,7 +136,7 @@ pub fn parse_github_release_payload(
 }
 
 pub async fn check_latest_release() -> Result<UpdateCheckResult, String> {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(2);
     let ua = format!("BiliDropsHelper/{CURRENT_VERSION}");
     if let Ok(val) = HeaderValue::from_str(&ua) {
         headers.insert(USER_AGENT, val);
@@ -140,18 +146,15 @@ pub async fn check_latest_release() -> Result<UpdateCheckResult, String> {
         HeaderValue::from_static("application/vnd.github+json"),
     );
 
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("初始化更新检查客户端失败: {e}"))?;
+    let client = crate::bilibili::client::shared_http()?;
 
     let url = format!(
         "https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
     );
     let resp = client
         .get(&url)
+        .headers(headers)
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .map_err(|e| format!("连接 GitHub 更新服务失败: {e}"))?;
@@ -208,6 +211,8 @@ mod tests {
         assert_eq!(res.latest_version, "1.2.0");
         assert_eq!(res.asset_name.as_deref(), Some("BiliDropsHelper-v1.2.0-win-x64.exe"));
         assert_eq!(res.download_url.as_deref(), Some("https://example.com/app.exe"));
+        assert_eq!(res.domestic_download_url, DOMESTIC_DOWNLOAD_URL);
+        assert_eq!(res.domestic_download_password, DOMESTIC_DOWNLOAD_PASSWORD);
         assert_eq!(res.asset_size_bytes, Some(18000000));
     }
 }

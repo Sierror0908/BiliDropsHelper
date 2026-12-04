@@ -147,6 +147,39 @@ impl Vault {
         &self.path
     }
 
+    fn avatar_cache_path(&self, uid: u64) -> Option<PathBuf> {
+        if uid == 0 {
+            return None;
+        }
+        self.path
+            .parent()
+            .map(|dir| dir.join("avatars").join(format!("{uid}.dat")))
+    }
+
+    pub fn save_avatar_cache(&self, uid: u64, data_url: &str) {
+        if data_url.is_empty() {
+            return;
+        }
+        let Some(path) = self.avatar_cache_path(uid) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Avoid redundant disk writes when the cached file already matches.
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if existing == data_url {
+                return;
+            }
+        }
+        let _ = fs::write(&path, data_url.as_bytes());
+    }
+
+    pub fn load_avatar_cache(&self, uid: u64) -> Option<String> {
+        let path = self.avatar_cache_path(uid)?;
+        fs::read_to_string(path).ok().filter(|s| !s.is_empty())
+    }
+
     pub fn load(&self) -> (PersistedState, Option<String>) {
         if !self.path.exists() {
             return (
@@ -223,6 +256,16 @@ impl Vault {
                 if migrated {
                     let _ = self.save(&state);
                 }
+                // Hydrate avatars from sidecar cache (or migrate inline base64 avatars out of state.json).
+                for acc in &mut state.accounts {
+                    if let Some(ref mut profile) = acc.profile {
+                        if let Some(ref data_url) = profile.avatar_data_url {
+                            self.save_avatar_cache(profile.uid, data_url);
+                        } else if let Some(cached) = self.load_avatar_cache(profile.uid) {
+                            profile.avatar_data_url = Some(cached);
+                        }
+                    }
+                }
                 (state, None)
             }
             Err(err) => {
@@ -248,7 +291,7 @@ impl Vault {
         }
     }
 
-    /// Atomic write: temp file -> sync_all -> replace target (#46, #53).
+    /// Atomic write: sidecar avatar cache -> strip inline base64 -> temp file -> sync_all -> replace target (#46, #53).
     pub fn save(&self, state: &PersistedState) -> Result<(), String> {
         if self.write_blocked.load(Ordering::SeqCst) {
             return Err("配置文件读取失败，已暂停写入以保护原有数据，请重启应用".to_string());
@@ -256,7 +299,19 @@ impl Vault {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(state)
+
+        // Persist avatars in lightweight sidecar files so state.json stays tiny (~2KB)
+        // instead of rewriting megabytes of base64 image data on every config/claim change.
+        let mut slim = state.clone();
+        for acc in &mut slim.accounts {
+            if let Some(ref mut profile) = acc.profile {
+                if let Some(data_url) = profile.avatar_data_url.take() {
+                    self.save_avatar_cache(profile.uid, &data_url);
+                }
+            }
+        }
+
+        let json = serde_json::to_string_pretty(&slim)
             .map_err(|e| format!("序列化配置失败: {e}"))?;
 
         let tmp_name = format!(
@@ -286,9 +341,23 @@ impl Vault {
             return Err(err);
         }
 
-        // On Windows, fs::rename fails if destination exists on older semantics or locked files;
-        // try direct rename first, then fallback remove+rename.
-        if let Err(first_err) = fs::rename(&tmp_path, &self.path) {
+        // Retry direct atomic rename briefly for transient Windows AV/sync locks before
+        // ever removing the existing target file, so a transient lock can't leave no state.json.
+        let mut rename_err = None;
+        for delay_ms in [0u64, 50, 150, 300] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(&tmp_path, &self.path) {
+                Ok(()) => {
+                    rename_err = None;
+                    break;
+                }
+                Err(e) => rename_err = Some(e),
+            }
+        }
+
+        if let Some(first_err) = rename_err {
             if self.path.exists() {
                 let _ = fs::remove_file(&self.path);
             }
@@ -486,6 +555,53 @@ mod tests {
         assert_eq!(acc.thread_count, DEFAULT_THREAD_COUNT);
         assert_eq!(acc.cookie_scheme, "dpapi");
         assert_eq!(acc.auth_status, AuthStatus::Valid);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stores_avatars_in_sidecar_cache_and_keeps_state_json_slim() {
+        let tmp_dir = std::env::temp_dir().join(format!("bdh_vault_avatar_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("state.json");
+        let vault = Vault::with_path(path.clone());
+
+        let fake_avatar = format!("data:image/jpeg;base64,{}", "A".repeat(4096));
+        let acc = StoredAccount {
+            id: "a1".into(),
+            label: "测试号".into(),
+            profile: Some(AccountProfile {
+                uid: 123456,
+                uname: "tester".into(),
+                face: "https://example.com/f.jpg".into(),
+                avatar_data_url: Some(fake_avatar.clone()),
+                level: 6,
+                vip_status: 1,
+            }),
+            ..Default::default()
+        };
+        let state = PersistedState {
+            version: STATE_VERSION,
+            config: GlobalConfig::default(),
+            accounts: vec![acc],
+        };
+        vault.save(&state).unwrap();
+
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw_json.contains("AAAA"),
+            "state.json must not embed large base64 avatars"
+        );
+
+        let (loaded, warn) = vault.load();
+        assert!(warn.is_none());
+        assert_eq!(
+            loaded.accounts[0]
+                .profile
+                .as_ref()
+                .and_then(|p| p.avatar_data_url.as_deref()),
+            Some(fake_avatar.as_str())
+        );
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { api, events } from "../api";
+import {
+  appStore,
+  DEFAULT_CONFIG,
+  MAX_LOG_ENTRIES,
+  useCoreState,
+  type CoreSnapshot,
+} from "../store/appStore";
 import type {
   AccountRuntimeSnapshot,
   AccountSummary,
@@ -9,77 +16,43 @@ import type {
   PowerCountdownState,
 } from "../types";
 
-export const MAX_LOG_ENTRIES = 600;
+export { DEFAULT_CONFIG, MAX_LOG_ENTRIES };
+
 /** Max UI refresh rate for high-frequency backend events (heartbeats, logs). */
 const FLUSH_INTERVAL_MS = 250;
 
-export const DEFAULT_CONFIG: GlobalConfig = {
-  sharedRoomIds: [23612045],
-  sharedTaskIds: [],
-  defaultThreadCount: 60,
-  reconnectDelaySeconds: 8,
-  taskQueryIntervalSeconds: 5,
-  staggerMs: 1000,
-  notifyUrls: [],
-  notifyOnTaskComplete: true,
-  notifyOnAuthExpired: true,
-  autoClaimRewards: true,
-  powerAction: "none",
-  powerActionDelaySeconds: 60,
-  minimizeToTray: true,
-  theme: "light",
-  developerMode: false,
-  verboseLogs: false,
-};
-
-export interface AppData {
-  booted: boolean;
-  appVersion: string;
-  config: GlobalConfig;
-  accounts: AccountSummary[];
-  runtimes: Record<string, AccountRuntimeSnapshot>;
-  logs: LogEntry[];
-  powerCountdown: PowerCountdownState | null;
-  /** Always the latest config — use when building a full config to save. */
+export interface AppCoreController extends CoreSnapshot {
   configRef: React.MutableRefObject<GlobalConfig>;
   accountsRef: React.MutableRefObject<AccountSummary[]>;
   setConfig: (cfg: GlobalConfig) => void;
-  setLogs: React.Dispatch<React.SetStateAction<LogEntry[]>>;
+  clearLogsLocal: () => void;
 }
 
 /**
- * Owns all backend-synchronised state.
+ * Wires Tauri backend events into `appStore` with 250ms coalescing and returns
+ * only the low-frequency core state (`config`, `accounts`, `booted`, `powerCountdown`).
  *
- * - Listeners are registered *before* bootstrap so nothing emitted in between is lost;
- *   early events are buffered and replayed on top of the bootstrap snapshot.
- * - `runtime-updated` and `log-entry` fire many times per second while mining
- *   (one per heartbeat), so they are coalesced and flushed at most every
- *   FLUSH_INTERVAL_MS instead of re-rendering the whole app per event.
+ * High-frequency telemetry (`runtimes`) and streaming `logs` are read via
+ * `useAccountRuntime`, `useAllRuntimes`, `useLogs`, and `useErrorLogCount` so
+ * unrelated views never re-render during mining.
  */
-export function useAppData(
-  onError: (msg: string) => void
-): AppData {
-  const [booted, setBooted] = useState(false);
-  const [appVersion, setAppVersion] = useState("");
-  const [config, setConfigState] = useState<GlobalConfig>(DEFAULT_CONFIG);
-  const [accounts, setAccounts] = useState<AccountSummary[]>([]);
-  const [runtimes, setRuntimes] = useState<Record<string, AccountRuntimeSnapshot>>({});
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [powerCountdown, setPowerCountdown] = useState<PowerCountdownState | null>(null);
+export function useAppData(onError: (msg: string) => void): AppCoreController {
+  const core = useCoreState();
 
-  const configRef = useRef<GlobalConfig>(DEFAULT_CONFIG);
-  const accountsRef = useRef<AccountSummary[]>([]);
+  const configRef = useRef<GlobalConfig>(core.config);
+  configRef.current = core.config;
+  const accountsRef = useRef<AccountSummary[]>(core.accounts);
+  accountsRef.current = core.accounts;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
   const setConfig = useCallback((cfg: GlobalConfig) => {
     configRef.current = cfg;
-    setConfigState(cfg);
+    appStore.setConfig(cfg);
   }, []);
 
-  const applyAccounts = useCallback((list: AccountSummary[]) => {
-    accountsRef.current = list;
-    setAccounts(list);
+  const clearLogsLocal = useCallback(() => {
+    appStore.replaceLogs([]);
   }, []);
 
   useEffect(() => {
@@ -90,6 +63,7 @@ export function useAppData(
 
     const pendingRuntimes = new Map<string, AccountRuntimeSnapshot>();
     let pendingLogs: LogEntry[] = [];
+    let earlyLogsReplaced: LogEntry[] | null = null;
     let earlyAccounts: AccountSummary[] | null = null;
     let earlyConfig: GlobalConfig | null = null;
     let earlyPower: PowerCountdownState | null | undefined;
@@ -98,19 +72,13 @@ export function useAppData(
       timer = null;
       if (disposed || !ready) return;
       if (pendingRuntimes.size > 0) {
-        const batch = Object.fromEntries(pendingRuntimes);
+        appStore.mergeRuntimes(pendingRuntimes);
         pendingRuntimes.clear();
-        setRuntimes((prev) => ({ ...prev, ...batch }));
       }
       if (pendingLogs.length > 0) {
         const batch = pendingLogs;
         pendingLogs = [];
-        setLogs((prev) => {
-          const merged = prev.concat(batch);
-          return merged.length > MAX_LOG_ENTRIES
-            ? merged.slice(merged.length - MAX_LOG_ENTRIES)
-            : merged;
-        });
+        appStore.appendLogs(batch);
       }
     };
 
@@ -123,15 +91,26 @@ export function useAppData(
     const register = async () => {
       const subs = await Promise.allSettled([
         events.onRuntimeUpdated((snap) => {
+          const prevStatus = appStore.getAccountRuntime(snap.accountId).status;
           pendingRuntimes.set(snap.accountId, snap);
-          scheduleFlush();
+          if (ready && prevStatus !== snap.status) {
+            // Flush lifecycle transitions immediately (0ms) so Start/Stop feels instant;
+            // keep 250ms batching only for steady-state heartbeat telemetry.
+            if (timer !== null) {
+              window.clearTimeout(timer);
+              timer = null;
+            }
+            flush();
+          } else {
+            scheduleFlush();
+          }
         }),
         events.onAccountsUpdated((list) => {
-          if (ready) applyAccounts(list);
+          if (ready) appStore.setAccounts(list);
           else earlyAccounts = list;
         }),
         events.onConfigUpdated((cfg) => {
-          if (ready) setConfig(cfg);
+          if (ready) appStore.setConfig(cfg);
           else earlyConfig = cfg;
         }),
         events.onLogEntry((entry) => {
@@ -141,9 +120,14 @@ export function useAppData(
           }
           scheduleFlush();
         }),
+        events.onLogsReplaced((entries) => {
+          pendingLogs = [];
+          if (ready) appStore.replaceLogs(entries);
+          else earlyLogsReplaced = entries;
+        }),
         events.onPowerCountdown((st) => {
           const next = st.active ? st : null;
-          if (ready) setPowerCountdown(next);
+          if (ready) appStore.setPowerCountdown(next);
           else earlyPower = next;
         }),
       ]);
@@ -158,30 +142,34 @@ export function useAppData(
     (async () => {
       await register();
       if (disposed) return;
-      // Anything received before the bootstrap request is older than its snapshot;
-      // only events arriving while the request is in flight are replayed on top.
       pendingRuntimes.clear();
       earlyAccounts = null;
       earlyConfig = null;
+      earlyLogsReplaced = null;
       earlyPower = undefined;
       try {
         const boot = await api.bootstrap();
         if (disposed) return;
-        setAppVersion(boot.appVersion);
-        setConfig(earlyConfig ?? boot.config);
-        applyAccounts(earlyAccounts ?? boot.accounts);
-        setRuntimes(boot.runtimes);
-        // Drop buffered log lines already contained in the bootstrap snapshot.
-        const lastBootId = boot.logs.length ? boot.logs[boot.logs.length - 1].id : -1;
+        appStore.setCorePatch({
+          booted: true,
+          appVersion: boot.appVersion,
+          config: earlyConfig ?? boot.config,
+          accounts: earlyAccounts ?? boot.accounts,
+          powerCountdown: earlyPower !== undefined ? earlyPower : boot.powerCountdown,
+        });
+        appStore.replaceRuntimes(boot.runtimes);
+        const initialLogs = earlyLogsReplaced ?? boot.logs;
+        const lastBootId = initialLogs.length ? initialLogs[initialLogs.length - 1].id : -1;
         pendingLogs = pendingLogs.filter((l) => l.id > lastBootId);
-        setLogs(boot.logs);
-        setPowerCountdown(earlyPower !== undefined ? earlyPower : boot.powerCountdown);
+        appStore.replaceLogs(initialLogs);
       } catch (err) {
         onErrorRef.current(`初始化失败: ${err}`);
+        if (!disposed) {
+          appStore.setCorePatch({ booted: true });
+        }
       } finally {
         if (!disposed) {
           ready = true;
-          setBooted(true);
           flush();
         }
       }
@@ -192,19 +180,13 @@ export function useAppData(
       if (timer !== null) window.clearTimeout(timer);
       unlisteners.forEach((fn) => fn());
     };
-  }, [applyAccounts, setConfig]);
+  }, []);
 
   return {
-    booted,
-    appVersion,
-    config,
-    accounts,
-    runtimes,
-    logs,
-    powerCountdown,
+    ...core,
     configRef,
     accountsRef,
     setConfig,
-    setLogs,
+    clearLogsLocal,
   };
 }

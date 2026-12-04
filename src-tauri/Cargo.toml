@@ -1,6 +1,6 @@
 [package]
 name = "bili-drops-helper"
-version = "1.1.0"
+version = "1.2.0"
 description = "Modern multi-account Bilibili Live Drops Miner built with Rust & Tauri v2"
 authors = ["硅谬Sierror (Sierror0908)"]
 edition = "2021"
@@ -17,7 +17,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "=2.4.2"
 tauri-plugin-opener = "=2.5.2"
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate"] }
 
@@ -46,6 +46,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 16
+lto = true
+codegen-units = 1
+panic = "abort"
 strip = true

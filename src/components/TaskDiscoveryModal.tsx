@@ -15,6 +15,22 @@ interface TaskDiscoveryModalProps {
 
 const FALLBACK_ROOM_ID = 23612045;
 
+function extractRoomId(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  const idx = trimmed.indexOf("live.bilibili.com/");
+  if (idx !== -1) {
+    candidate = trimmed
+      .slice(idx + "live.bilibili.com/".length)
+      .replace(/^blanc\//, "")
+      .split(/[?#/]/)[0]
+      .trim();
+  }
+  const rid = Number(candidate);
+  return Number.isInteger(rid) && rid > 0 ? rid : null;
+}
+
 export const TaskDiscoveryModal: React.FC<TaskDiscoveryModalProps> = ({
   open,
   defaultRoomId,
@@ -37,13 +53,14 @@ export const TaskDiscoveryModal: React.FC<TaskDiscoveryModalProps> = ({
   previewRef.current = previewAccountId;
 
   const runDiscover = useCallback(async (rawRoomId: string) => {
-    const rid = Number(rawRoomId.trim());
-    if (!Number.isInteger(rid) || rid <= 0) {
-      setErrorMsg("请输入有效的直播间号");
+    const rid = extractRoomId(rawRoomId);
+    if (rid === null) {
+      setErrorMsg("请输入有效的直播间号或 B 站直播间链接");
       setGroups([]);
       setSearched(true);
       return;
     }
+    setRoomIdInput(String(rid));
     const req = ++reqRef.current;
     setLoading(true);
     setErrorMsg(null);
@@ -97,9 +114,9 @@ export const TaskDiscoveryModal: React.FC<TaskDiscoveryModalProps> = ({
       open={open}
       onClose={onClose}
       width="md"
-      title="自动发现活动掉宝任务"
-      subtitle="直接解析直播间全部日期/分阶段掉宝任务，挂机中也可随时切换"
-      icon={<Sparkles className="h-5 w-5 shrink-0 text-pink-500" />}
+      title="发现掉宝任务"
+      subtitle="输入直播间号或链接，自动提取全部任务组"
+      icon={<Sparkles className="h-4 w-4 shrink-0 text-[#fb7299]" />}
       bodyClassName=""
       footer={
         <>
@@ -134,11 +151,10 @@ export const TaskDiscoveryModal: React.FC<TaskDiscoveryModalProps> = ({
       >
         <input
           type="text"
-          inputMode="numeric"
           aria-label="活动直播间号"
           value={roomIdInput}
           onChange={(e) => setRoomIdInput(e.target.value)}
-          placeholder="输入活动直播间号，例如 23612045"
+          placeholder="输入活动直播间号或粘贴直播间链接，例如 23612045"
           className="surface-input h-9 flex-1 rounded-lg px-3 font-mono text-sm"
         />
         <button type="submit" disabled={loading} className="btn btn-blue">
@@ -158,10 +174,10 @@ export const TaskDiscoveryModal: React.FC<TaskDiscoveryModalProps> = ({
             {errorMsg}
           </div>
         ) : groups.length === 0 && searched ? (
-          <div className="surface-subtle rounded-2xl border border-dashed border-soft p-8 text-center">
-            <p className="text-sm font-semibold text-ink">未在该直播间检测到掉宝活动任务</p>
-            <p className="mt-1.5 text-xs text-muted">
-              请确认房间号是否为带有掉宝专题的活动直播间，或在主页参数栏直接粘贴 totalv2 链接。
+          <div className="surface-subtle rounded-xl border border-dashed border-soft p-7 text-center">
+            <p className="text-sm font-medium text-ink">未检测到掉宝任务</p>
+            <p className="mt-1 text-xs text-muted">
+              请确认该直播间正在进行掉宝活动，或在参数中直接粘贴 totalv2 链接
             </p>
           </div>
         ) : groups.length > 0 ? (

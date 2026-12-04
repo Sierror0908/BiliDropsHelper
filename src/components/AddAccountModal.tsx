@@ -127,6 +127,7 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
   useEffect(() => {
     if (!open) {
       stopQr();
+      setMode("qr");
       setCookieInput("");
       setLabelInput("");
       setErrorMsg(null);
@@ -176,7 +177,7 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
       width="sm"
       dismissible={!submitting}
       title={targetAccountId ? `更新登录 · ${targetAccountLabel ?? ""}` : "添加 B 站账号"}
-      subtitle="登录状态会加密保存在本机，下次启动无需重新扫码"
+      subtitle="凭据本机加密保存，下次免重扫"
       bodyClassName=""
     >
       <div className="border-b border-soft p-2">
@@ -278,11 +279,11 @@ export const AddAccountModal: React.FC<AddAccountModalProps> = ({
 
         {mode === "import" && (
           <div className="space-y-4 text-center">
-            <div className="surface-subtle rounded-2xl border border-dashed border-soft p-6">
-              <FileUp className="mx-auto mb-3 h-9 w-9 text-sky-500" />
-              <p className="text-sm font-bold text-ink">一键导入旧版 Bilibili Drops Miner 配置</p>
-              <p className="mt-1.5 text-xs text-muted">
-                自动读取旧版 config.json 中的账号、房间号、任务 ID、线程数与通知地址。
+            <div className="surface-subtle rounded-xl border border-dashed border-soft p-5">
+              <FileUp className="mx-auto mb-2.5 h-7 w-7 text-muted" />
+              <p className="text-sm font-medium text-ink">导入旧版 config.json</p>
+              <p className="mt-1 text-xs text-muted">
+                自动读取旧版账号、房间号、任务 ID 与通知地址
               </p>
             </div>
             <button

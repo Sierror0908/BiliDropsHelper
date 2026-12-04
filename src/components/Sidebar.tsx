@@ -1,7 +1,6 @@
 import React, { memo, useCallback, useEffect, useState } from "react";
 import {
-  Github,
-  Home,
+  Layers,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -12,8 +11,9 @@ import {
   Square,
   Sun,
 } from "lucide-react";
-import { api } from "../api";
-import type { AccountRuntimeSnapshot, AccountSummary } from "../types";
+import { GITHUB_URL } from "../constants";
+import { useAccountRuntime, useAllRuntimes, useErrorLogCount } from "../store/appStore";
+import type { AccountSummary } from "../types";
 import {
   computeTaskStats,
   getAccountStatus,
@@ -22,9 +22,9 @@ import {
 } from "../utils/format";
 import { BrandLogo } from "./BrandLogo";
 import { Tooltip } from "./Tooltip";
-import { Avatar } from "./ui";
+import { Avatar, statusDotClass } from "./ui";
 
-export const GITHUB_URL = "https://github.com/Sierror0908/BiliDropsHelper";
+export { GITHUB_URL };
 
 export type ActiveTab =
   | { kind: "overview" }
@@ -33,14 +33,12 @@ export type ActiveTab =
   | { kind: "settings" };
 
 const COLLAPSE_KEY = "bdh_sidebar_collapsed";
-const NARROW_QUERY = "(max-width: 1023px)";
+const NARROW_QUERY = "(max-width: 820px)";
 
 interface SidebarProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   accounts: AccountSummary[];
-  runtimes: Record<string, AccountRuntimeSnapshot>;
-  errorLogCount: number;
   hasUpdate: boolean;
   appVersion: string;
   theme: "light" | "dark";
@@ -60,7 +58,6 @@ function useSidebarCollapsed(): [boolean, () => void] {
     return window.matchMedia(NARROW_QUERY).matches;
   });
 
-  // Auto-collapse to an icon rail when the window gets narrow, re-expand when wide.
   useEffect(() => {
     const mq = window.matchMedia(NARROW_QUERY);
     const onChange = (e: MediaQueryListEvent) => setCollapsed(e.matches);
@@ -82,12 +79,32 @@ function useSidebarCollapsed(): [boolean, () => void] {
   return [collapsed, toggle];
 }
 
+const RunningCountHint: React.FC<{ accounts: AccountSummary[] }> = ({ accounts }) => {
+  const runtimes = useAllRuntimes();
+  if (accounts.length === 0) return null;
+  const running = accounts.reduce(
+    (n, a) => (isRuntimeActive(getRuntimeOrIdle(runtimes, a.id)) ? n + 1 : n),
+    0
+  );
+  return (
+    <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] tabular-nums text-muted">
+      {running > 0 ? `${running}/${accounts.length}` : accounts.length}
+    </span>
+  );
+};
+
+/**
+ * Flicker-free desktop sidebar:
+ * - Every icon & avatar stays pinned on the exact same X-axis (center x = 34px in 68px rail)
+ *   so collapsing/expanding never causes horizontal icon jumps or text wrapping flashes.
+ * - Switches width atomically in 1 paint frame to prevent 10-frame ResizeObserver / @container
+ *   reflow stutter in the main workbench pane.
+ * - Footer keeps a constant single-row height with only Theme toggle and Collapse toggle.
+ */
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
   accounts,
-  runtimes,
-  errorLogCount,
   hasUpdate,
   appVersion,
   theme,
@@ -96,11 +113,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleAccountRun,
 }) => {
   const [collapsed, toggleCollapsed] = useSidebarCollapsed();
-
-  const runningCount = accounts.reduce(
-    (n, a) => (isRuntimeActive(getRuntimeOrIdle(runtimes, a.id)) ? n + 1 : n),
-    0
-  );
+  const errorLogCount = useErrorLogCount();
 
   const selectAccount = useCallback(
     (id: string) => onSelectTab({ kind: "account", accountId: id }),
@@ -109,136 +122,135 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside
-      className={`flex h-full shrink-0 flex-col border-r border-soft bg-[var(--bg-sidebar)] select-none transition-[width] duration-200 ${
-        collapsed ? "w-[68px]" : "w-64"
+      className={`flex h-full shrink-0 flex-col overflow-hidden border-r border-soft bg-[var(--bg-sidebar)] select-none ${
+        collapsed ? "w-[68px]" : "w-[236px]"
       }`}
     >
-      {/* Brand */}
-      <div className={`flex items-center gap-2.5 px-3.5 pb-3 pt-4 ${collapsed ? "justify-center" : ""}`}>
-        <BrandLogo size={collapsed ? 34 : 36} />
+      {/* Brand header — logo pinned at x = 21px (center 34px); version sits cleanly beside brand */}
+      <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-soft pl-[21px] pr-3">
+        <BrandLogo size={26} />
         {!collapsed && (
-          <div className="min-w-0">
-            <h1 className="truncate text-[15px] font-bold leading-tight tracking-tight text-ink">
+          <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+            <span className="truncate text-[14px] font-semibold tracking-tight text-ink">
               BiliDropsHelper
-            </h1>
-            <p className="text-xs text-muted">B 站直播掉宝助手</p>
+            </span>
+            {appVersion && (
+              <span className="shrink-0 font-mono text-[11px] text-muted">v{appVersion}</span>
+            )}
           </div>
         )}
       </div>
 
-      {/* Primary nav */}
-      <nav className="space-y-0.5 px-2.5 py-2" aria-label="主导航">
+      {/* Primary nav — icons pinned at x = 26px (center 34px) */}
+      <nav className="space-y-1 px-2.5 py-3" aria-label="主导航">
         <NavButton
           collapsed={collapsed}
           active={activeTab.kind === "overview"}
-          icon={<Home className="h-[18px] w-[18px]" />}
-          label="挂机主页"
-          badge={runningCount > 0 ? `${runningCount} 运行` : undefined}
-          badgeTone="success"
+          icon={<Layers className="h-4 w-4" />}
+          label="工作台"
+          trailing={!collapsed ? <RunningCountHint accounts={accounts} /> : undefined}
           onClick={() => onSelectTab({ kind: "overview" })}
         />
         <NavButton
           collapsed={collapsed}
           active={activeTab.kind === "logs"}
-          icon={<ScrollText className="h-[18px] w-[18px]" />}
-          label="运行日志"
-          badge={errorLogCount > 0 ? String(errorLogCount) : undefined}
-          badgeTone="danger"
+          icon={<ScrollText className="h-4 w-4" />}
+          label="日志"
+          dot={errorLogCount > 0 ? "danger" : undefined}
+          trailing={
+            !collapsed && errorLogCount > 0 ? (
+              <span className="rounded-md bg-rose-500/12 px-1.5 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                {errorLogCount}
+              </span>
+            ) : undefined
+          }
+          tourId="nav-logs"
           onClick={() => onSelectTab({ kind: "logs" })}
         />
         <NavButton
           collapsed={collapsed}
           active={activeTab.kind === "settings"}
-          icon={<Settings className="h-[18px] w-[18px]" />}
-          label="通知与设置"
-          badge={hasUpdate ? "新版本" : undefined}
-          badgeTone="brand"
+          icon={<Settings className="h-4 w-4" />}
+          label="设置"
+          dot={hasUpdate ? "brand" : undefined}
+          trailing={
+            !collapsed && hasUpdate ? (
+              <span className="rounded-md bg-[#fb7299]/14 px-1.5 py-0.5 text-[11.5px] font-semibold text-[#fb7299]">
+                更新
+              </span>
+            ) : undefined
+          }
+          tourId="nav-settings"
           onClick={() => onSelectTab({ kind: "settings" })}
         />
       </nav>
 
-      {/* Accounts header */}
+      {/* Accounts section header — constant height in both states */}
       <div
-        className={`mt-2 flex items-center px-4 pb-1.5 ${
-          collapsed ? "justify-center px-2" : "justify-between"
+        className={`mt-1 flex h-10 shrink-0 items-center border-t border-soft ${
+          collapsed ? "justify-center px-2" : "justify-between pl-[21px] pr-2.5"
         }`}
       >
-        {!collapsed && (
-          <span className="text-xs font-semibold uppercase tracking-wide text-muted">
-            账号 · {accounts.length}
-          </span>
-        )}
+        {!collapsed && <span className="param-key whitespace-nowrap">账号列表</span>}
         <Tooltip label="添加账号" placement={collapsed ? "right" : "bottom"}>
           <button
             type="button"
             aria-label="添加账号"
+            data-tour="add-account"
             onClick={onOpenAddAccount}
-            className="btn btn-soft-pink btn-sm !h-7 !px-2"
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] font-medium text-sub transition hover:bg-[var(--bg-hover)] hover:text-ink cursor-pointer"
           >
-            <Plus className="h-3.5 w-3.5" />
-            {!collapsed && "添加"}
+            <Plus className="h-4 w-4 shrink-0" />
+            {!collapsed && <span className="whitespace-nowrap">添加</span>}
           </button>
         </Tooltip>
       </div>
 
-      {/* Account list */}
-      <div className="flex-1 space-y-0.5 overflow-y-auto overflow-x-hidden px-2.5 pb-3">
-        {accounts.length === 0
-          ? !collapsed && (
-              <button
-                type="button"
-                onClick={onOpenAddAccount}
-                className="mt-1 flex w-full flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-strong)] px-4 py-6 text-center transition hover:border-pink-400 hover:bg-pink-500/5 cursor-pointer"
-              >
-                <Plus className="mb-1.5 h-5 w-5 text-pink-500" />
-                <span className="text-sm font-semibold text-ink">添加 B 站账号</span>
-                <span className="mt-0.5 text-xs text-muted">扫码 / Cookie / 旧配置</span>
-              </button>
-            )
-          : accounts.map((acc) => (
-              <SidebarAccountRow
-                key={acc.id}
-                account={acc}
-                runtime={getRuntimeOrIdle(runtimes, acc.id)}
-                selected={activeTab.kind === "account" && activeTab.accountId === acc.id}
-                collapsed={collapsed}
-                onSelect={selectAccount}
-                onToggleRun={onToggleAccountRun}
-              />
-            ))}
+      {/* Account list — avatars pinned at x = 21px (center 34px) */}
+      <div className="flex-1 space-y-1 overflow-y-auto overflow-x-hidden px-2.5 pb-2">
+        {accounts.length === 0 ? (
+          !collapsed && (
+            <button
+              type="button"
+              onClick={onOpenAddAccount}
+              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-[var(--border-strong)] px-3 py-3.5 text-[13px] text-muted transition hover:border-[#fb7299]/60 hover:text-ink cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              扫码添加账号
+            </button>
+          )
+        ) : (
+          accounts.map((acc) => (
+            <SidebarAccountRow
+              key={acc.id}
+              account={acc}
+              selected={activeTab.kind === "account" && activeTab.accountId === acc.id}
+              collapsed={collapsed}
+              onSelect={selectAccount}
+              onToggleRun={onToggleAccountRun}
+            />
+          ))
+        )}
       </div>
 
-      {/* Footer */}
+      {/* Minimal constant-height footer: strictly Theme toggle + Collapse toggle */}
       <div
-        className={`flex items-center gap-1 border-t border-soft px-2.5 py-2.5 ${
-          collapsed ? "flex-col" : ""
+        className={`flex h-12 shrink-0 items-center border-t border-soft ${
+          collapsed ? "justify-center gap-1 px-1" : "justify-between px-3"
         }`}
       >
         <FooterButton
           placement={collapsed ? "right" : "top"}
-          label={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
+          label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
           onClick={onToggleTheme}
-          icon={
-            theme === "dark" ? (
-              <Sun className="h-4 w-4 text-amber-400" />
-            ) : (
-              <Moon className="h-4 w-4" />
-            )
-          }
+          compact={collapsed}
+          icon={theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         />
-        <FooterButton
-          placement={collapsed ? "right" : "top"}
-          label="访问 GitHub 仓库"
-          onClick={() => api.openExternalUrl(GITHUB_URL).catch(() => {})}
-          icon={<Github className="h-4 w-4" />}
-        />
-        {!collapsed && appVersion && (
-          <span className="ml-auto mr-1 font-mono text-[11px] text-muted">v{appVersion}</span>
-        )}
         <FooterButton
           placement={collapsed ? "right" : "top"}
           label={collapsed ? "展开侧栏" : "收起侧栏"}
           onClick={toggleCollapsed}
+          compact={collapsed}
           icon={
             collapsed ? (
               <PanelLeftOpen className="h-4 w-4" />
@@ -257,13 +269,14 @@ const FooterButton: React.FC<{
   icon: React.ReactNode;
   onClick: () => void;
   placement: "top" | "right";
-}> = ({ label, icon, onClick, placement }) => (
+  compact?: boolean;
+}> = ({ label, icon, onClick, placement, compact = false }) => (
   <Tooltip label={label} placement={placement}>
     <button
       type="button"
       aria-label={label}
       onClick={onClick}
-      className="btn btn-ghost btn-sm !h-8 !w-8 !px-0"
+      className={`icon-btn ${compact ? "!h-7 !w-7" : "icon-btn-sm"}`}
     >
       {icon}
     </button>
@@ -272,41 +285,34 @@ const FooterButton: React.FC<{
 
 const SidebarAccountRow = memo(function SidebarAccountRow({
   account: acc,
-  runtime: rt,
   selected,
   collapsed,
   onSelect,
   onToggleRun,
 }: {
   account: AccountSummary;
-  runtime: AccountRuntimeSnapshot;
   selected: boolean;
   collapsed: boolean;
   onSelect: (id: string) => void;
   onToggleRun: (id: string, isRunning: boolean) => void;
 }) {
+  const rt = useAccountRuntime(acc.id);
   const status = getAccountStatus(acc.authStatus, rt);
   const isRunning = isRuntimeActive(rt);
   const stats = computeTaskStats(rt.tasks);
   const isExpired = status.key === "expired";
 
-  const secondary =
-    isRunning && rt.targetSessions > 0
-      ? `${rt.activeSessions}/${rt.targetSessions} 会话${
-          rt.avgSpeedMultiplier > 0 ? ` · ${rt.avgSpeedMultiplier.toFixed(1)}x` : ""
-        }`
-      : status.label;
-
+  // Left padding 11px inside px-2.5 (10px) = 21px -> 26px avatar centered at 34px in 68px rail
   const row = (
     <div
-      className={`group relative flex items-center gap-2.5 rounded-xl p-2 transition ${
+      className={`group relative flex h-10 items-center rounded-lg pl-[11px] pr-2 transition-colors ${
         selected
-          ? "bg-pink-500/10 dark:bg-pink-500/15"
-          : "hover:bg-[var(--bg-hover)]"
-      } ${collapsed ? "justify-center" : ""}`}
+          ? "bg-[#fb7299]/11 text-ink dark:bg-[#fb7299]/15"
+          : "text-sub hover:bg-[var(--bg-hover)] hover:text-ink"
+      }`}
     >
       {selected && (
-        <span className="absolute inset-y-2 left-0 w-[3px] rounded-full bg-[#fb7299]" />
+        <span className="absolute inset-y-2 left-0 w-[3px] rounded-r-full bg-[#fb7299]" />
       )}
       <button
         type="button"
@@ -318,53 +324,53 @@ const SidebarAccountRow = memo(function SidebarAccountRow({
         <Avatar
           src={acc.profile?.avatarDataUrl}
           alt={acc.label}
-          size={collapsed ? 36 : 34}
-          status={status.key}
+          size={26}
+          status={collapsed ? status.key : undefined}
         />
         {!collapsed && (
-          <span className="min-w-0 flex-1">
-            <span
-              className={`block truncate text-sm font-semibold ${
-                selected ? "text-pink-600 dark:text-pink-300" : "text-ink"
-              }`}
-            >
-              {acc.label}
-            </span>
-            <span
-              className={`block truncate text-xs tabular-nums ${
-                isExpired
-                  ? "text-rose-500"
-                  : isRunning
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : "text-muted"
-              }`}
-            >
-              {secondary}
-            </span>
+          <span className="min-w-0 flex-1 truncate whitespace-nowrap text-[13.5px] font-medium">
+            {acc.label}
           </span>
         )}
       </button>
 
       {!collapsed && (
-        <div className="relative flex h-8 w-10 shrink-0 items-center justify-end">
-          <span className="text-xs font-semibold tabular-nums text-muted transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
-            {stats.totalMilestones > 0 ? `${stats.overallPercent}%` : "--"}
+        <div className="relative flex h-6 w-12 shrink-0 items-center justify-end">
+          <span
+            className={`inline-flex items-center gap-1.5 font-mono text-[12px] tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0 ${
+              isExpired
+                ? "text-rose-500"
+                : isRunning
+                ? "font-medium text-emerald-600 dark:text-emerald-400"
+                : "text-muted"
+            }`}
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass(status.key)}`} />
+            {isExpired
+              ? "失效"
+              : isRunning && rt.avgSpeedMultiplier > 0
+              ? `${rt.avgSpeedMultiplier.toFixed(1)}x`
+              : isRunning
+              ? "启动"
+              : stats.totalMilestones > 0
+              ? `${stats.overallPercent}%`
+              : "—"}
           </span>
           <button
             type="button"
             disabled={isExpired && !isRunning}
             aria-label={isRunning ? `停止 ${acc.label}` : `启动 ${acc.label}`}
             onClick={() => onToggleRun(acc.id, isRunning)}
-            className={`absolute right-0 flex h-8 w-8 items-center justify-center rounded-lg opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 disabled:hidden cursor-pointer ${
+            className={`absolute right-0 flex h-6 w-6 items-center justify-center rounded-md opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 disabled:hidden cursor-pointer ${
               isRunning
-                ? "btn-soft-danger"
-                : "btn-soft-success"
+                ? "text-rose-500 hover:bg-rose-500/15"
+                : "text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400"
             }`}
           >
             {isRunning ? (
-              <Square className="h-3.5 w-3.5 fill-current" />
+              <Square className="h-3 w-3 fill-current" />
             ) : (
-              <Play className="h-3.5 w-3.5 fill-current" />
+              <Play className="h-3 w-3 fill-current" />
             )}
           </button>
         </div>
@@ -373,9 +379,9 @@ const SidebarAccountRow = memo(function SidebarAccountRow({
   );
 
   return collapsed ? (
-    <div className="w-full" title={`${acc.label} · ${status.label}`}>
+    <Tooltip block label={`${acc.label} · ${status.label}`} placement="right">
       {row}
-    </div>
+    </Tooltip>
   ) : (
     row
   );
@@ -386,54 +392,45 @@ const NavButton: React.FC<{
   active: boolean;
   icon: React.ReactNode;
   label: string;
-  badge?: string;
-  badgeTone: "success" | "danger" | "brand";
+  trailing?: React.ReactNode;
+  dot?: "danger" | "brand";
+  tourId?: string;
   onClick: () => void;
-}> = ({ collapsed, active, icon, label, badge, badgeTone, onClick }) => {
-  const toneClass =
-    badgeTone === "success"
-      ? "bg-emerald-500/14 text-emerald-700 dark:text-emerald-300"
-      : badgeTone === "danger"
-      ? "bg-rose-500/14 text-rose-600 dark:text-rose-300"
-      : "bg-pink-500/14 text-pink-600 dark:text-pink-300";
-  const dotClass =
-    badgeTone === "success"
-      ? "bg-emerald-500"
-      : badgeTone === "danger"
-      ? "bg-rose-500"
-      : "bg-pink-500";
+}> = ({ collapsed, active, icon, label, trailing, dot, tourId, onClick }) => {
+  const dotClass = dot === "danger" ? "bg-rose-500" : "bg-[#fb7299]";
 
+  // Left padding 16px inside px-2.5 (10px) = 26px -> 16px icon centered at 34px in 68px rail
   const btn = (
     <button
       type="button"
+      data-tour={tourId}
       onClick={onClick}
       aria-label={collapsed ? label : undefined}
       aria-current={active ? "page" : undefined}
-      className={`relative flex w-full items-center rounded-xl text-sm font-semibold transition cursor-pointer ${
-        collapsed ? "h-10 justify-center" : "justify-between px-3 py-2"
-      } ${
+      className={`relative flex h-9 w-full items-center rounded-lg pl-4 pr-2.5 text-[13.5px] font-medium transition-colors cursor-pointer ${
         active
-          ? "bg-pink-500/10 text-pink-600 dark:bg-pink-500/15 dark:text-pink-300"
+          ? "bg-[#fb7299]/11 text-ink dark:bg-[#fb7299]/15"
           : "text-sub hover:bg-[var(--bg-hover)] hover:text-ink"
       }`}
     >
-      <span className="flex items-center gap-3">
-        <span className={active ? "text-pink-500 dark:text-pink-400" : "text-muted"}>{icon}</span>
-        {!collapsed && label}
-      </span>
-      {badge &&
-        (collapsed ? (
-          <span className={`absolute right-2.5 top-2 h-2 w-2 rounded-full ${dotClass}`} />
-        ) : (
-          <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${toneClass}`}>
-            {badge}
-          </span>
-        ))}
+      {active && (
+        <span className="absolute inset-y-2 left-0 w-[3px] rounded-r-full bg-[#fb7299]" />
+      )}
+      <span className={`shrink-0 ${active ? "text-[#fb7299]" : "text-muted"}`}>{icon}</span>
+      {!collapsed && (
+        <>
+          <span className="ml-2.5 flex-1 truncate whitespace-nowrap text-left">{label}</span>
+          {trailing}
+        </>
+      )}
+      {collapsed && dot && (
+        <span className={`absolute right-2.5 top-2 h-1.5 w-1.5 rounded-full ${dotClass}`} />
+      )}
     </button>
   );
 
   return collapsed ? (
-    <Tooltip block label={badge ? `${label}（${badge}）` : label} placement="right">
+    <Tooltip block label={label} placement="right">
       {btn}
     </Tooltip>
   ) : (

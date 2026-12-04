@@ -1,5 +1,5 @@
 use crate::models::TaskGroupCandidate;
-use reqwest::header::{HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{HeaderValue, REFERER, USER_AGENT};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -11,19 +11,14 @@ pub async fn fetch_live_task_groups(room_id: u64) -> Result<Vec<TaskGroupCandida
         return Err("房间号必须大于 0".to_string());
     }
 
-    let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_UA));
-    headers.insert(REFERER, HeaderValue::from_static("https://live.bilibili.com/"));
-
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let client = crate::bilibili::client::shared_http()?;
 
     let url = format!("https://live.bilibili.com/{room_id}");
     let resp = client
         .get(&url)
+        .header(USER_AGENT, HeaderValue::from_static(DEFAULT_UA))
+        .header(REFERER, HeaderValue::from_static("https://live.bilibili.com/"))
+        .timeout(Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("获取直播间页面失败: {e}"))?;
@@ -41,10 +36,19 @@ pub async fn fetch_live_task_groups(room_id: u64) -> Result<Vec<TaskGroupCandida
 }
 
 fn extract_json_object_after_marker(raw: &str, marker: &str) -> Option<Value> {
-    let marker_idx = raw.find(marker)?;
-    let search_slice = &raw[marker_idx + marker.len()..];
-    let rel_start = search_slice.find('{')?;
-    let json_slice = &search_slice[rel_start..];
+    let mut offset = 0;
+    let json_slice = loop {
+        let rel = raw[offset..].find(marker)?;
+        let after_marker = &raw[offset + rel + marker.len()..];
+        let trimmed = after_marker.trim_start();
+        if let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_eq_trimmed = after_eq.trim_start();
+            if after_eq_trimmed.starts_with('{') {
+                break after_eq_trimmed;
+            }
+        }
+        offset += rel + marker.len();
+    };
 
     let mut depth: i32 = 0;
     let mut in_string = false;
@@ -379,7 +383,7 @@ fn extract_from_state_map(state: &HashMap<String, Vec<&Map<String, Value>>>) -> 
 
 pub fn extract_bili_live_task_groups(page_html: &str) -> Vec<TaskGroupCandidate> {
     if let Some(page_data) =
-        extract_json_object_after_marker(page_html, "window.__BILIACT_EVAPAGEDATA__ =")
+        extract_json_object_after_marker(page_html, "window.__BILIACT_EVAPAGEDATA__")
     {
         if let Some(layer_tree) = page_data.get("layerTree") {
             let groups = extract_from_eva_layer_tree(layer_tree);
@@ -400,7 +404,7 @@ pub fn extract_bili_live_task_groups(page_html: &str) -> Vec<TaskGroupCandidate>
     }
 
     if let Some(Value::Object(initial_state)) =
-        extract_json_object_after_marker(page_html, "window.__initialState =")
+        extract_json_object_after_marker(page_html, "window.__initialState")
     {
         let mut map: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
         for (k, v) in &initial_state {
@@ -480,5 +484,13 @@ mod tests {
         assert_eq!(groups[1].label, "5月23日");
         assert!(groups[1].active);
         assert_eq!(groups[1].task_ids, vec!["d2"]);
+    }
+
+    #[test]
+    fn extracts_minified_evapagedata_without_spaces_around_equals() {
+        let html = r#"<script>window.__BILIACT_EVAPAGEDATA__={"layerTree":[{"type":"Component","name":"EraTasklistPc","props":{"tasklist":[{"taskId":"min1"}]}}]};</script>"#;
+        let groups = extract_bili_live_task_groups(html);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].task_ids, vec!["min1"]);
     }
 }

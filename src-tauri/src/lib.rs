@@ -231,6 +231,12 @@ fn focus_main_window(app: &tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+    if let Some(state) = app.try_state::<AppState>() {
+        let mgr = Arc::clone(&state.manager);
+        tauri::async_runtime::spawn(async move {
+            mgr.on_window_shown().await;
+        });
+    }
 }
 
 fn setup_tray(app: &tauri::App, manager: Arc<AppManager>) -> tauri::Result<()> {
@@ -309,14 +315,15 @@ pub fn run() {
             let mgr_tray = Arc::clone(&manager);
             let _ = setup_tray(app, mgr_tray);
 
-            // Auto-verify saved encrypted accounts & preload task progress in background on startup
+            // Auto-verify saved encrypted accounts & preload task progress concurrently on startup
             let mgr_boot = Arc::clone(&manager);
             tauri::async_runtime::spawn(async move {
                 let verified = mgr_boot.verify_all_accounts().await;
-                for acc in verified {
-                    if acc.auth_status == crate::models::AuthStatus::Valid {
-                        let _ = mgr_boot.refresh_account_tasks(&acc.id).await;
-                    }
+                if verified
+                    .iter()
+                    .any(|acc| acc.auth_status == crate::models::AuthStatus::Valid)
+                {
+                    let _ = mgr_boot.refresh_all_tasks().await;
                 }
             });
 
@@ -329,6 +336,7 @@ pub fn run() {
                 let minimize = tauri::async_runtime::block_on(state.manager.minimize_to_tray());
                 if minimize {
                     api.prevent_close();
+                    state.manager.set_ui_visible(false);
                     let _ = window.hide();
                 } else {
                     let mgr = Arc::clone(&state.manager);

@@ -27,6 +27,7 @@ export interface GlobalConfig {
   theme: string;
   developerMode?: boolean;
   verboseLogs?: boolean;
+  autoCheckUpdates?: boolean;
 }
 
 export interface AccountProfile {
@@ -191,6 +192,8 @@ export interface UpdateCheckResult {
   releaseNotes: string;
   releaseUrl: string;
   downloadUrl: string | null;
+  domesticDownloadUrl?: string;
+  domesticDownloadPassword?: string;
   assetName: string | null;
   assetSizeBytes: number | null;
   publishedAt: string | null;

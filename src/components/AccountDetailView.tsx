@@ -1,41 +1,42 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Clock,
+  Gauge,
   Gift,
-  HeartPulse,
   Loader2,
   Play,
   QrCode,
   RefreshCw,
-  RotateCcw,
-  Save,
   Sliders,
   Sparkles,
   Square,
+  Target,
   Trash2,
-  Zap,
 } from "lucide-react";
 import type { AccountActions } from "../App";
 import { api } from "../api";
-import { useDraft } from "../hooks/useDraft";
-import type { AccountRuntimeSnapshot, AccountSummary, GlobalConfig } from "../types";
+import { useSavedIndicator } from "../hooks/useAutoConfig";
+import { useAccountRuntime } from "../store/appStore";
+import type { AccountSummary, GlobalConfig } from "../types";
 import {
+  buildVisualTaskGroups,
   computeTaskStats,
   formatDurationZh,
   getAccountStatus,
   isRuntimeActive,
 } from "../utils/format";
 import { ConfirmModal } from "./ConfirmModal";
-import { ProgressRing, TaskMilestoneBoard, WatchSparkline } from "./ProgressVisuals";
+import { TaskMilestoneBoard, WatchSparkline } from "./ProgressVisuals";
 import type { NotifyFn } from "./Toaster";
-import { Avatar, IconButton, ProgressBar, StatusPill, Switch } from "./ui";
+import { Avatar, Drawer, IconButton, StatusLabel, Switch } from "./ui";
 
 interface AccountDetailViewProps {
   account: AccountSummary;
-  runtime: AccountRuntimeSnapshot;
   globalConfig: GlobalConfig;
   claimingIds: ReadonlySet<string>;
   isRefreshing: boolean;
@@ -51,19 +52,18 @@ interface AccountDetailViewProps {
 
 type AutoClaimMode = "global" | "on" | "off";
 
-interface AccountDraft {
-  label: string;
-  notes: string;
-  useGlobal: boolean;
-  roomsText: string;
-  tasksText: string;
-  threadCount: number;
-  autoClaimMode: AutoClaimMode;
+function formatDurationMono(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(rem).padStart(2, "0")}s`;
+  return `${rem}s`;
 }
 
 export const AccountDetailView: React.FC<AccountDetailViewProps> = ({
   account,
-  runtime,
   globalConfig,
   claimingIds,
   isRefreshing,
@@ -76,256 +76,525 @@ export const AccountDetailView: React.FC<AccountDetailViewProps> = ({
   onBack,
   onNotify,
 }) => {
-  const source = useMemo<AccountDraft>(
-    () => ({
-      label: account.label,
-      notes: account.notes,
-      useGlobal: account.useGlobalConfig,
-      roomsText: account.roomIds.join(", "),
-      tasksText: account.taskIds.join(", "),
-      threadCount: account.threadCount,
-      autoClaimMode:
-        account.autoClaimOverride === null ? "global" : account.autoClaimOverride ? "on" : "off",
-    }),
-    [
-      account.label,
-      account.notes,
-      account.useGlobalConfig,
-      account.roomIds,
-      account.taskIds,
-      account.threadCount,
-      account.autoClaimOverride,
-    ]
-  );
-  const { draft, patch, dirty, reset } = useDraft(source);
-  const [saving, setSaving] = useState(false);
-  const [showConfig, setShowConfig] = useState(false);
+  const runtime = useAccountRuntime(account.id);
+  const [savedFlash, pulseSaved] = useSavedIndicator();
+
+  const [labelText, setLabelText] = useState(account.label);
+  const [notesText, setNotesText] = useState(account.notes);
+  const [roomsText, setRoomsText] = useState(account.roomIds.join(", "));
+  const [tasksText, setTasksText] = useState(account.taskIds.join(", "));
+  const [threadCount, setThreadCount] = useState(account.threadCount);
+
+  const dirtyRef = useRef({ label: false, notes: false, rooms: false, tasks: false, threads: false });
+  const valsRef = useRef({ labelText, notesText, roomsText, tasksText, threadCount });
+  valsRef.current = { labelText, notesText, roomsText, tasksText, threadCount };
+  const timersRef = useRef<Record<string, number | undefined>>({});
+
+  const accRoomsJoined = account.roomIds.join(", ");
+  const accTasksJoined = account.taskIds.join(", ");
+
+  useEffect(() => {
+    if (!dirtyRef.current.label) setLabelText(account.label);
+  }, [account.label]);
+  useEffect(() => {
+    if (!dirtyRef.current.notes) setNotesText(account.notes);
+  }, [account.notes]);
+  useEffect(() => {
+    if (!dirtyRef.current.rooms) setRoomsText(accRoomsJoined);
+  }, [accRoomsJoined]);
+  useEffect(() => {
+    if (!dirtyRef.current.tasks) setTasksText(accTasksJoined);
+  }, [accTasksJoined]);
+  useEffect(() => {
+    if (!dirtyRef.current.threads) setThreadCount(account.threadCount);
+  }, [account.threadCount]);
+
+  const [configOpen, setConfigOpen] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
 
   const status = getAccountStatus(account.authStatus, runtime);
   const isRunning = isRuntimeActive(runtime);
   const isStopping = runtime.status === "stopping";
   const isExpired = status.key === "expired";
   const stats = computeTaskStats(runtime.tasks);
-  const rampPct =
-    runtime.targetSessions > 0
-      ? Math.round((runtime.activeSessions / runtime.targetSessions) * 100)
-      : 0;
+  const visualGroups = useMemo(() => buildVisualTaskGroups(runtime.tasks), [runtime.tasks]);
   const effectiveRoomIds = account.useGlobalConfig ? globalConfig.sharedRoomIds : account.roomIds;
+  const autoClaimMode: AutoClaimMode =
+    account.autoClaimOverride === null ? "global" : account.autoClaimOverride ? "on" : "off";
 
-  const handleSaveConfig = async () => {
-    const label = draft.label.trim();
-    if (!label) {
-      onNotify("备注名称不能为空", "error");
-      return;
-    }
-    setSaving(true);
-    try {
-      const [parsedRooms, parsedTasks] = draft.useGlobal
-        ? [account.roomIds, account.taskIds]
-        : await Promise.all([api.parseRoomIds(draft.roomsText), api.parseTaskIds(draft.tasksText)]);
-      await api.updateAccount({
-        id: account.id,
-        label,
-        notes: draft.notes,
-        useGlobalConfig: draft.useGlobal,
-        roomIds: parsedRooms,
-        taskIds: parsedTasks,
-        threadCount: draft.threadCount,
-        autoClaimOverride: draft.autoClaimMode === "global" ? null : draft.autoClaimMode === "on",
-      });
-      reset();
-      onNotify("账号配置已保存");
-      setShowConfig(false);
-    } catch (err) {
-      onNotify(String(err), "error");
-    } finally {
-      setSaving(false);
+  const allExpanded =
+    visualGroups.length > 0 && visualGroups.every((g) => expandedKeys.has(g.key));
+
+  const toggleGroupKey = (key: string) => {
+    setExpandedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleAllGroups = () => {
+    if (allExpanded) setExpandedKeys(new Set());
+    else setExpandedKeys(new Set(visualGroups.map((g) => g.key)));
+  };
+
+  const clearTimer = (key: string) => {
+    const t = timersRef.current[key];
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      timersRef.current[key] = undefined;
     }
   };
 
-  return (
-    <div className="space-y-4">
-      <button type="button" onClick={onBack} className="btn btn-ghost btn-sm -ml-2">
-        <ArrowLeft className="h-4 w-4" />
-        挂机主页
-      </button>
+  const patchAccount = useCallback(
+    async (payload: Parameters<typeof api.updateAccount>[0]) => {
+      try {
+        await api.updateAccount(payload);
+        pulseSaved();
+      } catch (err) {
+        onNotify(String(err), "error");
+      }
+    },
+    [onNotify, pulseSaved]
+  );
 
-      {/* Hero */}
-      <section className="card flex flex-wrap items-center justify-between gap-4 p-5">
-        <div className="flex min-w-0 items-center gap-4">
-          <Avatar
-            src={account.profile?.avatarDataUrl}
-            alt={account.label}
-            size={56}
-            status={status.key}
-            rounded="xl"
-          />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="truncate text-xl font-bold text-ink">{account.label}</h2>
-              {account.profile && (
-                <span className="rounded-md bg-sky-500/12 px-1.5 py-0.5 text-xs font-bold text-sky-600 dark:text-sky-300">
-                  LV{account.profile.level}
-                </span>
-              )}
-              <StatusPill status={status.key} label={status.label} />
-              {account.authStatus === "valid" && (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  登录有效
-                </span>
-              )}
-            </div>
-            <p className="mt-0.5 truncate text-sm text-muted">
-              {account.profile ? `UID ${account.profile.uid}` : "待验证"} · 房间{" "}
-              {effectiveRoomIds.join(", ") || "未设"} ·{" "}
-              {account.useGlobalConfig ? "跟随主页参数" : "独立参数"}
-            </p>
-            {account.notes && <p className="mt-0.5 truncate text-xs text-muted">{account.notes}</p>}
-          </div>
+  const flushLabel = useCallback(() => {
+    clearTimer("label");
+    if (!dirtyRef.current.label) return;
+    dirtyRef.current.label = false;
+    const trimmed = valsRef.current.labelText.trim();
+    if (!trimmed) {
+      setLabelText(account.label);
+      return;
+    }
+    if (trimmed !== account.label) {
+      void patchAccount({ id: account.id, label: trimmed });
+    }
+  }, [account.id, account.label, patchAccount]);
+
+  const flushNotes = useCallback(() => {
+    clearTimer("notes");
+    if (!dirtyRef.current.notes) return;
+    dirtyRef.current.notes = false;
+    void patchAccount({ id: account.id, notes: valsRef.current.notesText });
+  }, [account.id, patchAccount]);
+
+  const flushRooms = useCallback(async () => {
+    clearTimer("rooms");
+    if (!dirtyRef.current.rooms) return;
+    dirtyRef.current.rooms = false;
+    try {
+      const parsed = await api.parseRoomIds(valsRef.current.roomsText);
+      await patchAccount({ id: account.id, roomIds: parsed });
+    } catch (err) {
+      onNotify(String(err), "error");
+    }
+  }, [account.id, onNotify, patchAccount]);
+
+  const flushTasks = useCallback(async () => {
+    clearTimer("tasks");
+    if (!dirtyRef.current.tasks) return;
+    dirtyRef.current.tasks = false;
+    try {
+      const parsed = await api.parseTaskIds(valsRef.current.tasksText);
+      await patchAccount({ id: account.id, taskIds: parsed });
+    } catch (err) {
+      onNotify(String(err), "error");
+    }
+  }, [account.id, onNotify, patchAccount]);
+
+  const flushThreads = useCallback(() => {
+    clearTimer("threads");
+    if (!dirtyRef.current.threads) return;
+    dirtyRef.current.threads = false;
+    void patchAccount({ id: account.id, threadCount: valsRef.current.threadCount });
+  }, [account.id, patchAccount]);
+
+  const flushAll = useCallback(() => {
+    flushLabel();
+    flushNotes();
+    void flushRooms();
+    void flushTasks();
+    flushThreads();
+  }, [flushLabel, flushNotes, flushRooms, flushTasks, flushThreads]);
+
+  useEffect(() => () => flushAll(), [flushAll]);
+
+  const handleCloseDrawer = () => {
+    flushAll();
+    setConfigOpen(false);
+  };
+
+  return (
+    <div className="flex min-h-full flex-col">
+      {/* Elevated 56px Breadcrumb Header */}
+      <header className="surface-header sticky top-0 z-10 flex h-14 items-center justify-between gap-3 px-6">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[13px] font-medium text-muted transition hover:bg-[var(--bg-hover)] hover:text-ink"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            工作台
+          </button>
+          <span className="text-muted/60">/</span>
+          <Avatar src={account.profile?.avatarDataUrl} alt={account.label} size={26} />
+          <span className="truncate text-[15px] font-semibold text-ink">{account.label}</span>
+          {account.profile && (
+            <span className="hidden font-mono text-[12px] tabular-nums text-muted md:inline">
+              LV{account.profile.level} · {account.profile.uid}
+            </span>
+          )}
+          <StatusLabel status={status.key} label={status.label} />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex items-center gap-1.5">
           <IconButton
-            label="更新扫码登录"
+            size="sm"
+            label="重新扫码"
             tooltipPlacement="bottom"
             onClick={() => actions.reauth(account)}
-            icon={<QrCode className="h-4 w-4 text-pink-500" />}
+            icon={<QrCode className="h-4 w-4" />}
           />
           <IconButton
-            label={isVerifying ? "正在校验登录状态..." : "校验登录状态"}
+            size="sm"
+            label="校验登录"
             tooltipPlacement="bottom"
             disabled={isVerifying}
             onClick={() => actions.verify(account.id)}
             icon={
               isVerifying ? (
-                <Loader2 className="h-4 w-4 animate-spin text-emerald-500" />
+                <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                <CheckCircle2 className="h-4 w-4" />
               )
             }
           />
           <IconButton
-            label="账号独立设置"
+            size="sm"
+            label="账号参数"
             tooltipPlacement="bottom"
-            active={showConfig}
-            aria-expanded={showConfig}
-            onClick={() => setShowConfig((v) => !v)}
+            active={configOpen}
+            onClick={() => setConfigOpen(true)}
             icon={<Sliders className="h-4 w-4" />}
           />
           <IconButton
-            label="移除该账号"
+            size="sm"
+            label="移除账号"
             tooltipPlacement="bottom"
             disabled={removing}
             onClick={() => setConfirmRemove(true)}
-            icon={<Trash2 className="h-4 w-4 text-rose-500" />}
+            icon={<Trash2 className="h-4 w-4 text-muted hover:text-rose-500" />}
           />
+
+          <div className="mx-1 h-4 w-px bg-[var(--border-soft)]" />
 
           {isRunning || isStopping ? (
             <button
+              key="stop-detail"
               type="button"
               disabled={isStopping || isToggling}
               onClick={() => actions.stop(account.id)}
-              className="btn btn-danger ml-1"
+              className="btn btn-soft-danger"
             >
               {isStopping || isToggling ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Square className="h-4 w-4 fill-current" />
+                <Square className="h-3 w-3 fill-current" />
               )}
-              {isStopping || isToggling ? "停止中..." : "停止挂机"}
+              {isStopping || isToggling ? "停止中" : "停止"}
             </button>
           ) : (
             <button
+              key="start-detail"
               type="button"
               disabled={isExpired || isToggling}
               onClick={() => actions.start(account.id)}
-              className="btn btn-primary ml-1"
+              className="btn btn-brand"
             >
               {isToggling ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Play className="h-4 w-4 fill-current" />
+                <Play className="h-3 w-3 fill-current" />
               )}
-              {isToggling ? "启动中..." : "开始挂机"}
+              {isToggling ? "启动中" : "开始挂机"}
             </button>
           )}
         </div>
-      </section>
+      </header>
 
-      {/* Per-account config */}
-      {showConfig && (
-        <section className="card space-y-4 p-5" aria-label="账号独立设置">
-          <div className="flex items-center justify-between">
-            <h3 className="section-title">
-              账号独立设置
-              {dirty && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
-                  未保存
-                </span>
-              )}
-            </h3>
-            <button type="button" onClick={() => setShowConfig(false)} className="btn btn-ghost btn-sm">
-              收起
+      <div className="@container mx-auto w-full max-w-[1040px] space-y-5 px-6 py-5">
+        {/* Inline alerts */}
+        {isExpired && (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/[0.08] px-4 py-3 text-[13px] text-rose-700 dark:text-rose-300">
+            <span className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              登录已失效，重新扫码后即可继续挂机
+            </span>
+            <button
+              type="button"
+              onClick={() => actions.reauth(account)}
+              className="btn btn-danger btn-sm"
+            >
+              重新扫码
             </button>
           </div>
+        )}
+        {runtime.errorMessage && !isExpired && (
+          <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/[0.08] px-4 py-3 text-[13px] text-rose-700 dark:text-rose-300">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="break-all">{runtime.errorMessage}</span>
+          </div>
+        )}
+        {runtime.zeroGrowthWarning && (
+          <div className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.09] px-4 py-3 text-[13px] text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            心跳正常但时长未增长：请确认直播间是否开播，或静置后调低线程数重试。
+          </div>
+        )}
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div>
-              <label className="field-label" htmlFor="ad-label">
-                备注名称
-              </label>
-              <input
-                id="ad-label"
-                type="text"
-                value={draft.label}
-                onChange={(e) => patch({ label: e.target.value })}
-                className="surface-input h-9 w-full rounded-lg px-3 text-sm"
-              />
+        {/* Unified Telemetry + Rate Panel */}
+        <section className="card grid grid-cols-1 divide-y divide-[var(--border-soft)] overflow-hidden @[740px]:grid-cols-[336px_1fr] @[740px]:divide-x @[740px]:divide-y-0">
+          <div className="grid grid-cols-2 divide-x divide-y divide-[var(--border-soft)]">
+            <SpecCell
+              icon={<Gauge className="h-3.5 w-3.5 text-[#fb7299]" />}
+              label="实时倍率"
+              value={
+                runtime.avgSpeedMultiplier > 0 ? `${runtime.avgSpeedMultiplier.toFixed(1)}x` : "—"
+              }
+              meta={
+                globalConfig.developerMode
+                  ? `RTT ${runtime.avgLatencyMs}ms`
+                  : account.useGlobalConfig
+                  ? "跟随全局"
+                  : "独立参数"
+              }
+            />
+            <SpecCell
+              icon={<Activity className="h-3.5 w-3.5 text-sky-500" />}
+              label="活跃会话"
+              value={`${runtime.activeSessions}/${runtime.targetSessions}`}
+              meta={
+                globalConfig.developerMode
+                  ? `HB ${runtime.totalHeartbeatsOk}/${runtime.totalHeartbeatsErr}`
+                  : effectiveRoomIds.length > 0
+                  ? `${effectiveRoomIds.length} 个房间`
+                  : "未设房间"
+              }
+            />
+            <SpecCell
+              icon={<Clock className="h-3.5 w-3.5 text-amber-500" />}
+              label="本次有效"
+              value={formatDurationMono(runtime.totalWatchGainedSecs)}
+              title={formatDurationZh(runtime.totalWatchGainedSecs)}
+              meta={isRunning ? "持续累计" : "本次累计"}
+            />
+            <SpecCell
+              icon={<Target className="h-3.5 w-3.5 text-emerald-500" />}
+              label="掉宝进度"
+              value={`${stats.overallPercent}%`}
+              meta={`${stats.completedMilestones}/${stats.totalMilestones} 档 · 已领 ${stats.claimedMilestones}`}
+            />
+          </div>
+
+          <div className="px-5 py-4">
+            <WatchSparkline
+              history={runtime.history}
+              height={120}
+              lastSyncAt={runtime.lastTaskSyncAt}
+            />
+          </div>
+        </section>
+
+        {/* Full-width Live Rooms Strip */}
+        {runtime.rooms.length > 0 && (
+          <section className="card divide-y divide-[var(--border-soft)] overflow-hidden">
+            {runtime.rooms.map((r) => (
+              <div
+                key={r.roomId}
+                className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-3 text-[13px]"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span className="inline-flex shrink-0 items-center gap-2">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        r.liveStatus === 1 ? "bg-emerald-500" : "bg-zinc-400"
+                      }`}
+                    />
+                    <span className="param-val text-[13px] font-semibold">{r.roomId}</span>
+                  </span>
+                  {r.uname && <span className="shrink-0 font-medium text-ink">{r.uname}</span>}
+                  {r.title && <span className="min-w-0 truncate text-muted">{r.title}</span>}
+                </div>
+                <span className="shrink-0 rounded-md border border-soft bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[12px] tabular-nums text-sub">
+                  {r.activeSessions}/{r.targetSessions} 会话
+                </span>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {/* Drop Tasks Table */}
+        <section className="space-y-3" aria-label="掉宝任务">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-baseline gap-2.5">
+              <h2 className="text-[15px] font-semibold text-ink">掉宝任务</h2>
+              <span className="font-mono text-[12.5px] tabular-nums text-muted">
+                {visualGroups.length} 组
+                {stats.claimableMilestones > 0 ? ` · ${stats.claimableMilestones} 可领` : ""}
+              </span>
             </div>
-            <div>
-              <label className="field-label" htmlFor="ad-notes">
-                备注说明
-              </label>
-              <input
-                id="ad-notes"
-                type="text"
-                value={draft.notes}
-                onChange={(e) => patch({ notes: e.target.value })}
-                placeholder="例如：守望先锋掉宝大号"
-                className="surface-input h-9 w-full rounded-lg px-3 text-sm"
+
+            <div className="flex items-center gap-2">
+              {visualGroups.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleAllGroups}
+                  className="btn btn-ghost btn-sm"
+                >
+                  {allExpanded ? "全部收起" : "全部展开"}
+                </button>
+              )}
+              <button type="button" onClick={onOpenDiscover} className="btn btn-soft-pink btn-sm">
+                <Sparkles className="h-3.5 w-3.5" />
+                发现任务
+              </button>
+              <IconButton
+                size="sm"
+                bordered
+                label="刷新进度"
+                disabled={isRefreshing}
+                onClick={() => actions.refresh(account.id)}
+                icon={<RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />}
               />
+              <button
+                type="button"
+                disabled={isClaiming}
+                onClick={() => actions.claim(account.id)}
+                className={`btn btn-sm ${
+                  stats.claimableMilestones > 0 || isClaiming ? "btn-reward" : "btn-secondary"
+                }`}
+              >
+                {isClaiming ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Gift className="h-3.5 w-3.5" />
+                )}
+                {isClaiming
+                  ? "领取中"
+                  : stats.claimableMilestones > 0
+                  ? `领取全部 (${stats.claimableMilestones})`
+                  : "检查领奖"}
+              </button>
             </div>
           </div>
 
-          <div className="surface-subtle grid grid-cols-1 gap-4 rounded-xl p-4 md:grid-cols-2">
+          <TaskMilestoneBoard
+            tasks={runtime.tasks}
+            speedMultiplier={runtime.avgSpeedMultiplier}
+            claimingIds={claimingIds}
+            accountClaiming={isClaiming}
+            onClaimTask={(ids) => actions.claim(account.id, ids)}
+            expandedKeys={expandedKeys}
+            onToggleKey={toggleGroupKey}
+          />
+        </section>
+      </div>
+
+      {/* Per-account config drawer (instant auto-save) */}
+      <Drawer
+        open={configOpen}
+        onClose={handleCloseDrawer}
+        title={
+          <span className="inline-flex items-center gap-2">
+            账号参数 · {account.label}
+            <span
+              aria-live="polite"
+              className={`inline-flex items-center gap-1 text-[11.5px] font-normal text-emerald-600 transition-opacity duration-200 dark:text-emerald-400 ${
+                savedFlash ? "opacity-100" : "opacity-0"
+              }`}
+            >
+              <Check className="h-3 w-3" />
+              已生效
+            </span>
+          </span>
+        }
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="field-label" htmlFor="ad-label">
+              备注名称
+            </label>
+            <input
+              id="ad-label"
+              type="text"
+              value={labelText}
+              onChange={(e) => {
+                setLabelText(e.target.value);
+                dirtyRef.current.label = true;
+                clearTimer("label");
+                timersRef.current.label = window.setTimeout(flushLabel, 500);
+              }}
+              onBlur={flushLabel}
+              className="surface-input h-9 w-full rounded-lg px-3 text-[13px]"
+            />
+          </div>
+
+          <div>
+            <label className="field-label" htmlFor="ad-notes">
+              备注
+            </label>
+            <input
+              id="ad-notes"
+              type="text"
+              value={notesText}
+              onChange={(e) => {
+                setNotesText(e.target.value);
+                dirtyRef.current.notes = true;
+                clearTimer("notes");
+                timersRef.current.notes = window.setTimeout(flushNotes, 500);
+              }}
+              onBlur={flushNotes}
+              placeholder="可选"
+              className="surface-input h-9 w-full rounded-lg px-3 text-[13px]"
+            />
+          </div>
+
+          <div className="space-y-3.5 border-t border-soft pt-4">
             <Switch
-              checked={draft.useGlobal}
-              onChange={(v) => patch({ useGlobal: v })}
-              label="跟随主页参数"
-              description="使用主页共享的房间号、任务 ID 与线程数"
+              checked={account.useGlobalConfig}
+              onChange={(v) => void patchAccount({ id: account.id, useGlobalConfig: v })}
+              label="跟随全局参数"
             />
             <div className="flex items-center justify-between gap-3">
-              <label className="text-sm font-semibold text-ink" htmlFor="ad-autoclaim">
+              <label className="text-[14px] font-medium text-ink" htmlFor="ad-autoclaim">
                 自动领奖
               </label>
               <select
                 id="ad-autoclaim"
-                value={draft.autoClaimMode}
-                onChange={(e) => patch({ autoClaimMode: e.target.value as AutoClaimMode })}
-                className="surface-input h-8 rounded-lg px-2.5 text-sm"
+                value={autoClaimMode}
+                onChange={(e) => {
+                  const mode = e.target.value as AutoClaimMode;
+                  void patchAccount({
+                    id: account.id,
+                    autoClaimOverride: mode === "global" ? null : mode === "on",
+                  });
+                }}
+                className="surface-input h-9 rounded-lg px-3 text-[13px]"
               >
-                <option value="global">跟随主页 ({globalConfig.autoClaimRewards ? "开" : "关"})</option>
-                <option value="on">强制开启</option>
-                <option value="off">强制关闭</option>
+                <option value="global">跟随全局（{globalConfig.autoClaimRewards ? "开" : "关"}）</option>
+                <option value="on">开启</option>
+                <option value="off">关闭</option>
               </select>
             </div>
           </div>
 
-          {!draft.useGlobal && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {!account.useGlobalConfig && (
+            <div className="space-y-4 border-t border-soft pt-4">
               <div>
                 <label className="field-label" htmlFor="ad-rooms">
                   独立直播间号
@@ -333,248 +602,70 @@ export const AccountDetailView: React.FC<AccountDetailViewProps> = ({
                 <input
                   id="ad-rooms"
                   type="text"
-                  value={draft.roomsText}
-                  onChange={(e) => patch({ roomsText: e.target.value })}
-                  className="surface-input h-9 w-full rounded-lg px-3 font-mono text-sm"
+                  value={roomsText}
+                  onChange={(e) => {
+                    setRoomsText(e.target.value);
+                    dirtyRef.current.rooms = true;
+                    clearTimer("rooms");
+                    timersRef.current.rooms = window.setTimeout(() => void flushRooms(), 500);
+                  }}
+                  onBlur={() => void flushRooms()}
+                  className="surface-input h-9 w-full rounded-lg px-3 font-mono text-[13px]"
                 />
               </div>
               <div>
-                <div className="mb-1.5 flex items-center justify-between">
+                <div className="mb-2 flex items-center justify-between">
                   <label className="field-label !mb-0" htmlFor="ad-threads">
                     并发线程数
                   </label>
-                  <strong className="font-mono text-sm tabular-nums text-pink-500">
-                    {draft.threadCount}
-                  </strong>
+                  <span className="param-val text-[13px] font-semibold">{threadCount}</span>
                 </div>
                 <input
                   id="ad-threads"
                   type="range"
                   min={1}
                   max={128}
-                  value={draft.threadCount}
-                  onChange={(e) => patch({ threadCount: Number(e.target.value) })}
-                  className="mt-2 w-full cursor-pointer accent-pink-500"
+                  value={threadCount}
+                  onChange={(e) => {
+                    setThreadCount(Number(e.target.value));
+                    dirtyRef.current.threads = true;
+                    clearTimer("threads");
+                    timersRef.current.threads = window.setTimeout(flushThreads, 250);
+                  }}
+                  onPointerUp={flushThreads}
+                  onKeyUp={flushThreads}
+                  onBlur={flushThreads}
+                  className="bdh-slider"
                 />
               </div>
-              <div className="md:col-span-2">
+              <div>
                 <label className="field-label" htmlFor="ad-tasks">
                   独立任务 ID
                 </label>
                 <textarea
                   id="ad-tasks"
-                  rows={2}
-                  value={draft.tasksText}
-                  onChange={(e) => patch({ tasksText: e.target.value })}
-                  className="surface-input w-full resize-y rounded-lg px-3 py-2 font-mono text-xs leading-relaxed"
+                  rows={3}
+                  value={tasksText}
+                  onChange={(e) => {
+                    setTasksText(e.target.value);
+                    dirtyRef.current.tasks = true;
+                    clearTimer("tasks");
+                    timersRef.current.tasks = window.setTimeout(() => void flushTasks(), 600);
+                  }}
+                  onBlur={() => void flushTasks()}
+                  className="surface-input w-full resize-y rounded-lg px-3 py-2 font-mono text-[12.5px] leading-relaxed"
                 />
               </div>
             </div>
           )}
-
-          <div className="flex justify-end gap-2">
-            {dirty && (
-              <button type="button" onClick={reset} className="btn btn-ghost">
-                <RotateCcw className="h-4 w-4" />
-                撤销
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={saving || !dirty}
-              onClick={handleSaveConfig}
-              className="btn btn-blue"
-            >
-              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              保存设置
-            </button>
-          </div>
-        </section>
-      )}
-
-      {/* Alerts */}
-      {runtime.errorMessage && (
-        <div role="alert" className="flex items-start gap-2.5 rounded-xl bg-rose-500/10 px-4 py-3 text-sm font-medium text-rose-700 dark:text-rose-300">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span className="break-all">{runtime.errorMessage}</span>
         </div>
-      )}
-      {isExpired && (
-        <div className="flex items-center justify-between gap-3 rounded-xl bg-rose-500/10 px-4 py-3 text-sm font-medium text-rose-700 dark:text-rose-300">
-          <span className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            登录已失效，重新扫码后即可继续挂机
-          </span>
-          <button type="button" onClick={() => actions.reauth(account)} className="btn btn-danger btn-sm">
-            <QrCode className="h-3.5 w-3.5" />
-            重新扫码
-          </button>
-        </div>
-      )}
-      {runtime.zeroGrowthWarning && (
-        <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/12 px-4 py-3 text-sm font-medium text-amber-800 dark:text-amber-300">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>
-            心跳正常但时长暂未增长：请确认直播间是否开播，或是否触发平台风控（建议静置 30 分钟后调低线程数重试）。
-          </span>
-        </div>
-      )}
-
-      {/* Telemetry + trend */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-        <section className="card flex flex-col p-5">
-          <div className="flex items-center justify-between">
-            <span className="section-title">
-              <HeartPulse className="h-4 w-4 text-pink-500" />
-              会话状态
-            </span>
-            <span className="text-xs tabular-nums text-muted">
-              {runtime.lastTaskSyncAt ? `同步于 ${runtime.lastTaskSyncAt}` : "未同步"}
-            </span>
-          </div>
-
-          <div className="mt-4 flex items-center gap-5">
-            <ProgressRing percent={stats.overallPercent} size={84} strokeWidth={7} sublabel="总进度" />
-            <div className="min-w-0 flex-1 space-y-3">
-              <div>
-                <div className="flex justify-between text-xs text-muted">
-                  <span>活跃会话</span>
-                  <span className="font-semibold tabular-nums text-ink">
-                    {runtime.activeSessions}/{runtime.targetSessions} ({rampPct}%)
-                  </span>
-                </div>
-                <ProgressBar percent={rampPct} height={7} className="mt-1.5" label="会话建立进度" />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="surface-subtle rounded-lg px-3 py-2">
-                  <span className="block truncate text-xs text-muted">心跳 ✓/✗</span>
-                  <span className="text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-                    {runtime.totalHeartbeatsOk}
-                  </span>
-                  <span className="mx-1 text-muted">/</span>
-                  <span className="text-sm font-bold tabular-nums text-rose-500">
-                    {runtime.totalHeartbeatsErr}
-                  </span>
-                </div>
-                <div className="surface-subtle rounded-lg px-3 py-2">
-                  <span className="block text-xs text-muted">
-                    {globalConfig.developerMode ? "倍率 / RTT" : "实时倍率"}
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-sm font-bold tabular-nums text-sky-600 dark:text-sky-400">
-                    <Zap className="h-3.5 w-3.5 text-amber-500" />
-                    {runtime.avgSpeedMultiplier > 0 ? `${runtime.avgSpeedMultiplier.toFixed(1)}x` : "--"}
-                    {globalConfig.developerMode && (
-                      <span className="ml-1 font-mono text-xs text-muted">{runtime.avgLatencyMs}ms</span>
-                    )}
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section className="card p-5 xl:col-span-2">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <span className="section-title">
-              <Activity className="h-4 w-4 text-sky-500" />
-              实时有效时长趋势
-            </span>
-            <span className="text-sm font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-              本次增量：{formatDurationZh(runtime.totalWatchGainedSecs)}
-            </span>
-          </div>
-          <WatchSparkline history={runtime.history} height={104} />
-        </section>
-      </div>
-
-      {/* Live rooms */}
-      {runtime.rooms.length > 0 && (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {runtime.rooms.map((r) => (
-            <div key={r.roomId} className="card flex items-center justify-between gap-3 px-4 py-3">
-              <div className="min-w-0">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    className={`shrink-0 rounded px-1.5 py-px text-[11px] font-semibold ${
-                      r.liveStatus === 1
-                        ? "bg-rose-500/12 text-rose-600 dark:text-rose-300"
-                        : "surface-subtle text-muted"
-                    }`}
-                  >
-                    {r.liveStatus === 1 ? "直播中" : "未开播"}
-                  </span>
-                  <span className="font-mono text-sm font-bold text-ink">{r.roomId}</span>
-                  {r.uname && <span className="truncate text-sm text-muted">{r.uname}</span>}
-                </div>
-                {r.title && <p className="mt-1 truncate text-sm text-sub">{r.title}</p>}
-              </div>
-              <div className="shrink-0 text-right text-xs tabular-nums">
-                <div className="font-bold text-sky-600 dark:text-sky-400">
-                  {r.activeSessions}/{r.targetSessions} 会话
-                </div>
-                <div className="mt-0.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                  +{formatDurationZh(r.watchGainedSecs)}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Drop tasks */}
-      <section className="space-y-3" aria-label="掉宝任务">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-bold text-ink">掉宝任务</h3>
-            <p className="text-sm text-muted">
-              达标 {stats.completedMilestones}/{stats.totalMilestones} · 已领 {stats.claimedMilestones} · 待领{" "}
-              {stats.claimableMilestones}
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <button type="button" onClick={onOpenDiscover} className="btn btn-soft-pink">
-              <Sparkles className="h-4 w-4" />
-              发现任务
-            </button>
-            <IconButton
-              label={isRefreshing ? "刷新中..." : "立即刷新任务进度"}
-              disabled={isRefreshing}
-              onClick={() => actions.refresh(account.id)}
-              icon={<RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin text-sky-500" : ""}`} />}
-            />
-            <button
-              type="button"
-              disabled={isClaiming}
-              onClick={() => actions.claim(account.id)}
-              className={`btn ${stats.claimableMilestones > 0 || isClaiming ? "btn-reward" : "btn-secondary"}`}
-            >
-              {isClaiming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Gift className="h-4 w-4" />}
-              {isClaiming
-                ? "领取中..."
-                : stats.claimableMilestones > 0
-                ? `一键领取 ${stats.claimableMilestones}`
-                : "检查并领取"}
-            </button>
-          </div>
-        </div>
-
-        <TaskMilestoneBoard
-          tasks={runtime.tasks}
-          speedMultiplier={runtime.avgSpeedMultiplier}
-          claimingIds={claimingIds}
-          accountClaiming={isClaiming}
-          onClaimTask={(ids) => actions.claim(account.id, ids)}
-        />
-      </section>
+      </Drawer>
 
       <ConfirmModal
         open={confirmRemove}
-        title="确认删除该账号？"
-        description={`确定要移除账号「${account.label}」${
-          account.profile ? `（UID ${account.profile.uid}）` : ""
-        }吗？将会停止该账号正在运行的挂机连接，并清除本地保存的加密登录凭据，此操作不可撤销。`}
-        confirmLabel="确认移除账号"
+        title="移除该账号？"
+        description={`将停止「${account.label}」的挂机连接并删除本机保存的登录凭据。`}
+        confirmLabel="确认移除"
         busy={removing}
         onCancel={() => setConfirmRemove(false)}
         onConfirm={async () => {
@@ -590,3 +681,25 @@ export const AccountDetailView: React.FC<AccountDetailViewProps> = ({
     </div>
   );
 };
+
+const SpecCell: React.FC<{
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  meta: string;
+  title?: string;
+}> = ({ icon, label, value, meta, title }) => (
+  <div className="flex flex-col justify-between px-4 py-3.5">
+    <div className="param-key flex items-center gap-1.5">
+      {icon}
+      {label}
+    </div>
+    <div
+      title={title}
+      className="param-val mt-2 whitespace-nowrap text-[20px] font-semibold leading-none tracking-tight"
+    >
+      {value}
+    </div>
+    <div className="mt-1.5 truncate font-mono text-[11.5px] tabular-nums text-muted">{meta}</div>
+  </div>
+);

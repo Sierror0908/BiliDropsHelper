@@ -95,7 +95,9 @@ impl SessionIdentity {
 #[derive(Clone)]
 pub struct BilibiliClient {
     http: reqwest::Client,
-    cookie_header: Arc<RwLock<String>>,
+    /// Pre-validated Cookie header value so hot-path heartbeat requests never re-validate or
+    /// re-allocate the cookie header bytes.
+    cookie_header: Arc<RwLock<Option<HeaderValue>>>,
     bili_jct: Arc<RwLock<String>>,
     wbi_cache: Arc<RwLock<Option<(String, String)>>>,
     /// Single-flight guard so concurrent sessions don't all hit `nav` on a WBI cache miss.
@@ -104,8 +106,8 @@ pub struct BilibiliClient {
 
 /// One process-wide connection pool / TLS config. Cookies are sent as explicit per-request
 /// headers (no cookie store), so sharing the pool between accounts cannot mix credentials;
-/// it only avoids re-initialising TLS and a fresh pool for every verify/refresh/claim call.
-fn shared_http() -> Result<reqwest::Client, String> {
+/// it only avoids re-initialising TLS and a fresh pool for every verify/refresh/claim/update call.
+pub(crate) fn shared_http() -> Result<reqwest::Client, String> {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = HTTP.get() {
         return Ok(client.clone());
@@ -151,9 +153,10 @@ fn parse_profile_from_nav(payload: &Value) -> Option<AccountProfile> {
 impl BilibiliClient {
     pub fn new(cookie: &str) -> Result<Self, String> {
         let (_map, cookie_header, bili_jct) = build_cookie_state(cookie);
+        let cookie_val = HeaderValue::from_str(&cookie_header).ok();
         Ok(Self {
             http: shared_http()?,
-            cookie_header: Arc::new(RwLock::new(cookie_header)),
+            cookie_header: Arc::new(RwLock::new(cookie_val)),
             bili_jct: Arc::new(RwLock::new(bili_jct)),
             wbi_cache: Arc::new(RwLock::new(None)),
             wbi_refresh: Arc::new(Mutex::new(())),
@@ -162,7 +165,7 @@ impl BilibiliClient {
 
     pub async fn update_cookie(&self, cookie: &str) {
         let (_map, header, jct) = build_cookie_state(cookie);
-        *self.cookie_header.write().await = header;
+        *self.cookie_header.write().await = HeaderValue::from_str(&header).ok();
         *self.bili_jct.write().await = jct;
         *self.wbi_cache.write().await = None;
     }
@@ -172,19 +175,18 @@ impl BilibiliClient {
     }
 
     async fn default_headers(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
+        let mut headers = HeaderMap::with_capacity(4);
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers.insert(REFERER, HeaderValue::from_static("https://www.bilibili.com/"));
         headers.insert(ORIGIN, HeaderValue::from_static("https://www.bilibili.com"));
-        let cookie = self.cookie_header.read().await;
-        if let Ok(val) = HeaderValue::from_str(&cookie) {
-            headers.insert(COOKIE, val);
+        if let Some(val) = self.cookie_header.read().await.as_ref() {
+            headers.insert(COOKIE, val.clone());
         }
         headers
     }
 
     async fn live_headers(&self, room_id: u64, lite: bool) -> HeaderMap {
-        let mut headers = HeaderMap::new();
+        let mut headers = HeaderMap::with_capacity(4);
         let referer = if lite {
             format!("https://live.bilibili.com/blanc/{room_id}?liteVersion=true")
         } else {
@@ -195,15 +197,14 @@ impl BilibiliClient {
         }
         headers.insert(ORIGIN, HeaderValue::from_static("https://live.bilibili.com"));
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        let cookie = self.cookie_header.read().await;
-        if let Ok(val) = HeaderValue::from_str(&cookie) {
-            headers.insert(COOKIE, val);
+        if let Some(val) = self.cookie_header.read().await.as_ref() {
+            headers.insert(COOKIE, val.clone());
         }
         headers
     }
 
     async fn mission_headers(&self, task_id: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
+        let mut headers = HeaderMap::with_capacity(4);
         let referer = format!(
             "https://www.bilibili.com/blackboard/era/award-exchange.html?task_id={}",
             urlencoding::encode(task_id)
@@ -213,9 +214,8 @@ impl BilibiliClient {
         }
         headers.insert(ORIGIN, HeaderValue::from_static("https://www.bilibili.com"));
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        let cookie = self.cookie_header.read().await;
-        if let Ok(val) = HeaderValue::from_str(&cookie) {
-            headers.insert(COOKIE, val);
+        if let Some(val) = self.cookie_header.read().await.as_ref() {
+            headers.insert(COOKIE, val.clone());
         }
         headers
     }
